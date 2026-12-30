@@ -1,0 +1,19 @@
+[package]
+name = "pacdog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+lexopt.workspace = true
+libc.workspace = true
+pacdog-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# Integration tests live at the top of the workspace and drive the real binary.
+[[test]]
+name = "cli"
+path = "../../tests/cli.rs"

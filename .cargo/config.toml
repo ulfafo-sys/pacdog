@@ -1,0 +1,12 @@
+[alias]
+# The binary that gets copied into LFS: `cargo static`
+static = "build --release --target x86_64-unknown-linux-musl"
+
+# Rust links with its own copy of the musl startup files. Don't set `linker = "musl-gcc"`:
+# its specs quietly turn the result into a dynamically linked binary.
+[target.x86_64-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+# zstd and ring compile some C, and that does have to be built against musl.
+CC_x86_64_unknown_linux_musl = "musl-gcc"
