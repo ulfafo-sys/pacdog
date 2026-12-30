@@ -16,6 +16,9 @@ pub fn newest(recipes: &[&Recipe], keyfile: Option<&Path>) -> Result<BTreeMap<Pk
     let result = dir.path().join("newest.json");
     let mut config = Table::new();
     let mut general = Table::new();
+    // nvchecker only saves what it found if it's also told where the old versions are.
+    let old = dir.path().join("oldest.json");
+    general.insert("oldver".into(), text(&old.to_string_lossy()));
     general.insert("newver".into(), text(&result.to_string_lossy()));
     if let Some(keyfile) = keyfile {
         let keyfile = std::path::absolute(keyfile)?;
@@ -31,7 +34,7 @@ pub fn newest(recipes: &[&Recipe], keyfile: Option<&Path>) -> Result<BTreeMap<Pk
     fs::write(&path, toml::to_string(&config)?)?;
 
     let status = Command::new("nvchecker")
-        .args(["--logger", "pretty", "--level", "warning", "-c"])
+        .args(["--logger", "pretty", "-l", "warning", "-c"])
         .arg(&path)
         .status()
         .context("starting nvchecker (on Arch: pacman -S nvchecker)")?;
@@ -117,6 +120,16 @@ fn entry(update: &Update) -> Table {
             put(key, field(value));
         }
     }
+    let has_tags = matches!(
+        update.source,
+        UpdateSource::Github | UpdateSource::Gitlab | UpdateSource::Git
+    );
+    if has_tags && (update.prefix.is_some() || update.from_pattern.is_none()) {
+        // Repos have all sorts of tags. Only look at the prefix followed by a plain version, or
+        // `tiny-curl-8.4.0` would count as the newest curl.
+        let prefix = escape(update.prefix.as_deref().unwrap_or_default());
+        put("include_regex", text(&format!(r"{prefix}\d[\w.]*")));
+    }
     if !update.ignore.is_empty() {
         let words: Vec<String> = update.ignore.iter().map(|w| escape(w)).collect();
         put(
@@ -175,6 +188,10 @@ mod tests {
         let github = make("source='github'\nrepo='a/b'\nprefix='v'\nignore=['rc','beta']");
         assert_eq!(github["github"].as_str(), Some("a/b"));
         assert_eq!(github["exclude_regex"].as_str(), Some("(?i).*(rc|beta).*"));
+        assert_eq!(github["include_regex"].as_str(), Some(r"v\d[\w.]*"));
+        // Without a prefix there's no telling what the pattern is meant to match.
+        let pattern = make("source='git'\nurl='x'\nfrom_pattern='R_(.*)'\nto_pattern='x'");
+        assert!(!pattern.contains_key("include_regex"));
         let gnu = make("source='gnu-ftp'\npackage='libtool'");
         assert_eq!(gnu["regex"].as_str(), Some(r"libtool-(\d[\d.]*)\.tar\."));
     }

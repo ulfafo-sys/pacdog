@@ -94,7 +94,8 @@ impl System {
         let (stdout, stderr) = text(&out);
         assert!(
             out.status.success(),
-            "{args:?} failed\n--- stdout\n{stdout}\n--- stderr\n{stderr}"
+            "{args:?} failed ({})\n--- stdout\n{stdout}\n--- stderr\n{stderr}",
+            out.status
         );
         stdout
     }

@@ -75,18 +75,11 @@ fn verify_in(signed: &Signed, keys: &[PathBuf], dir: &Path) -> Result<Outcome> {
         out => out.at("starting", "gpgv")?,
     };
 
-    // The exit code alone doesn't cover revoked keys.
     let status = String::from_utf8_lossy(&out.stdout);
-    let line = |tag: &str| {
-        let mut lines = status.lines().filter_map(|l| l.strip_prefix("[GNUPG:] "));
-        lines.find_map(|l| l.strip_prefix(tag)?.strip_prefix(' '))
-    };
     if out.status.success()
-        && line("REVKEYSIG").is_none()
-        && let Some(valid) = line("VALIDSIG")
+        && let Some(fingerprint) = signer(&status)
     {
-        let fingerprint = valid.split(' ').next().unwrap_or_default();
-        return Ok(Outcome::Good(fingerprint.to_owned()));
+        return Ok(Outcome::Good(fingerprint));
     }
     let why = String::from_utf8_lossy(&out.stderr);
     Err(Error::other(format!(
@@ -94,6 +87,30 @@ fn verify_in(signed: &Signed, keys: &[PathBuf], dir: &Path) -> Result<Outcome> {
         signed.filename,
         why.trim().replace('\n', "\n  ")
     )))
+}
+
+/// Reads the fingerprint of the key that made a good signature from gpgv's status output. gpgv's
+/// exit code isn't enough, because it's also happy with keys that were revoked or had expired.
+fn signer(status: &str) -> Option<String> {
+    let line = |tag: &str| {
+        let mut lines = status.lines().filter_map(|l| l.strip_prefix("[GNUPG:] "));
+        lines.find_map(|l| l.strip_prefix(tag)?.strip_prefix(' '))
+    };
+    // Fingerprint, date, time of the signature, and more.
+    let mut valid = line("VALIDSIG")?.split(' ');
+    let fingerprint = valid.next()?;
+    let signed: u64 = valid.nth(1)?.parse().ok()?;
+    if line("REVKEYSIG").is_some() {
+        return None;
+    }
+    if line("EXPKEYSIG").is_some() {
+        // Old releases stay valid when their key expires. New ones shouldn't be using it.
+        let expired: u64 = line("KEYEXPIRED")?.parse().ok()?;
+        if signed >= expired {
+            return None;
+        }
+    }
+    Some(fingerprint.to_owned())
 }
 
 /// The program that unpacks `file`, if `sig` is for the uncompressed version: `linux.tar.sign`
@@ -150,6 +167,22 @@ mod tests {
         assert_eq!(signs_uncompressed("a.tar.gz", "a.tar.asc"), Some("gzip"));
         assert_eq!(signs_uncompressed("a.tar.xz", "a.tar.xz.sig"), None);
         assert_eq!(signs_uncompressed("a.tar.gz", "a.tar.gz.asc"), None);
+    }
+
+    #[test]
+    fn expired_and_revoked_keys() {
+        // What gpgv says about openssl-4.0.1, signed three months before the key expired.
+        let status = "[GNUPG:] NEWSIG\n[GNUPG:] KEYEXPIRED 1788873729\n\
+             [GNUPG:] EXPKEYSIG 216094DFD0CB81EF OpenSSL <openssl@openssl.org>\n\
+             [GNUPG:] VALIDSIG BA5473A2B0587B07FB27CF2D216094DFD0CB81EF 2026-06-09 1781005219 0 4\n";
+        assert!(signer(status).unwrap().starts_with("BA5473A2"));
+        assert_eq!(signer(&status.replace("1781005219", "1790000000")), None);
+        assert_eq!(signer(&status.replace("EXPKEYSIG", "REVKEYSIG")), None);
+        assert!(signer(&status.replace("EXPKEYSIG", "GOODSIG")).is_some());
+        assert_eq!(
+            signer("[GNUPG:] ERRSIG 216094DFD0CB81EF 1 10 00 1781005219 9"),
+            None
+        );
     }
 
     #[test]

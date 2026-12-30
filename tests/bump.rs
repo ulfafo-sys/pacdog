@@ -71,7 +71,8 @@ impl Setup {
     /// Installs a fake nvchecker that always finds these versions.
     fn upstream(&self, json: &str) {
         let script = format!(
-            "#!/bin/sh\nfor last; do :; done\ncp \"$last\" '{}'\n\
+            "#!/bin/sh\n[ \"$1 $2 $3 $4 $5\" = '--logger pretty -l warning -c' ] || exit 2\n\
+             for last; do :; done\ngrep -q '^oldver = ' \"$last\" || exit 0\ncp \"$last\" '{}'\n\
              out=$(sed -n 's/^newver = \"\\(.*\\)\"/\\1/p' \"$last\")\necho '{json}' > \"$out\"\n",
             self.path("config-seen").display()
         );

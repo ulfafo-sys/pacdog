@@ -1,0 +1,33 @@
+# /etc/pacdog.toml. Everything here is optional, and the values shown are examples.
+
+# What -Su skips. These are upgraded only when you name them. This is also the default.
+hold = ["glibc", "gcc", "binutils", "linux-api-headers"]
+
+# How many versions of each package -Sc leaves in the cache for rolling back.
+keep = 3
+
+# Daim eats treats while you wait.
+i_love_daim = true
+
+[repo]
+# A git repo, or an https link to a .tar.gz snapshot of one, which works without git.
+# url  = "https://example.org/pacdog-recipes.git"
+# Or a directory that -Sy never touches, for working on recipes:
+dir = "/home/me/pacdog-recipes"
+
+[build]
+# The unprivileged user that builds when pacdog runs as root:
+#   useradd --system --shell /usr/bin/nologin pacdog
+user = "pacdog"
+jobs = 16
+cflags = "-O2 -pipe -march=native"
+cxxflags = "-O2 -pipe -march=native"
+# Things the system has that pacdog didn't install.
+provided = ["perl", "python"]
+
+# Options for every recipe that has them, and for single packages.
+[options]
+tests = false
+
+[package.zlib.options]
+tests = true
