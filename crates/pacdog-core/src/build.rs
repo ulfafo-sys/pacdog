@@ -48,6 +48,15 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Arch keeps the scripts that come with Perl, like pod2man, in a directory of their own.
+    fn search_path(&self) -> &'static str {
+        if self.buildroot.join("usr/bin/core_perl").is_dir() {
+            "/usr/bin:/usr/sbin:/usr/bin/core_perl"
+        } else {
+            "/usr/bin:/usr/sbin"
+        }
+    }
+
     /// Whether builds use what's installed in the root being managed, rather than some other
     /// system's compiler and libraries.
     pub fn is_self_hosted(&self) -> bool {
@@ -263,7 +272,7 @@ impl<'a> Job<'a> {
         let build = &self.builder.config.build;
         let jobs = self.builder.config.jobs();
         let mut env: Vec<(String, OsString)> = [
-            ("PATH", "/usr/bin:/usr/sbin".into()),
+            ("PATH", self.builder.search_path().into()),
             ("LC_ALL", "C.UTF-8".into()),
             ("TZ", "UTC".into()),
             ("TERM", "dumb".into()),

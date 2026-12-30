@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::archive::Package;
 use crate::db::Installed;
 use crate::error::{IoContext, Result};
-use crate::fetch::cached_path;
+use crate::fetch::{cached_path, cached_sig_path};
 use crate::recipe::Origin;
 use crate::repo::Repo;
 use crate::root::Root;
@@ -49,7 +49,8 @@ pub fn unneeded(
             .values()
             .flat_map(|r| &r.sources)
             .filter(|s| matches!(s.origin, Origin::Url(_)))
-            .map(|s| cached_path(root, s))
+            .flat_map(|s| [Some(cached_path(root, s)), cached_sig_path(root, s)])
+            .flatten()
             .collect();
         let sources = files(&root.sources())?;
         doomed.extend(sources.into_iter().filter(|p| !used.contains(p)));

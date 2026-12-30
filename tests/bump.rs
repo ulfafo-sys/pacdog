@@ -1,0 +1,222 @@
+//! `pacdog-bump`, with a made-up nvchecker and a local web server.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+#[path = "common/serve.rs"]
+mod serve;
+
+struct Setup {
+    tmp: tempfile::TempDir,
+}
+
+const RECIPE: &str = r#"# About this recipe
+name    = "foo"
+version = "1.0"   # the version
+release = 3
+summary = "x"
+
+[[source]]
+url    = "@url@/foo-{version}.txt"  # main source
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[update]
+source = "github"
+repo   = "foo/foo"
+ignore = ["rc"]
+"#;
+
+impl Setup {
+    fn new(url: &str) -> Self {
+        let s = Setup {
+            tmp: tempfile::tempdir().unwrap(),
+        };
+        fs::create_dir_all(s.path("repo/foo")).unwrap();
+        fs::create_dir_all(s.path("bin")).unwrap();
+        fs::write(s.path("repo/foo/pkg.toml"), RECIPE.replace("@url@", url)).unwrap();
+        fs::write(
+            s.path("repo/foo/build"),
+            "mkdir -p $PKGDIR/usr; cp foo-* $PKGDIR/usr/foo",
+        )
+        .unwrap();
+        s.git(&["init", "-qb", "main"]);
+        s.git(&["config", "user.name", "test"]);
+        s.git(&["config", "user.email", "test@localhost"]);
+        s.git(&["add", "-A"]);
+        s.git(&["commit", "-qm", "start"]);
+        s
+    }
+
+    fn path(&self, p: &str) -> PathBuf {
+        self.tmp.path().join(p)
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(self.path("repo"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// Installs a fake nvchecker that always finds these versions.
+    fn upstream(&self, json: &str) {
+        let script = format!(
+            "#!/bin/sh\nfor last; do :; done\ncp \"$last\" '{}'\n\
+             out=$(sed -n 's/^newver = \"\\(.*\\)\"/\\1/p' \"$last\")\necho '{json}' > \"$out\"\n",
+            self.path("config-seen").display()
+        );
+        fs::write(self.path("bin/nvchecker"), script).unwrap();
+        fs::set_permissions(
+            self.path("bin/nvchecker"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let path = std::env::var("PATH").unwrap();
+        Command::new(env!("CARGO_BIN_EXE_pacdog-bump"))
+            .arg("--repo")
+            .arg(self.path("repo"))
+            .arg("--cache")
+            .arg(self.path("cache"))
+            .args(args)
+            .env("PATH", format!("{}:{path}", self.path("bin").display()))
+            .output()
+            .unwrap()
+    }
+
+    fn recipe(&self) -> String {
+        fs::read_to_string(self.path("repo/foo/pkg.toml")).unwrap()
+    }
+}
+
+fn text(out: &Output) -> String {
+    let both = [&out.stdout[..], &out.stderr[..]].concat();
+    String::from_utf8_lossy(&both).into_owned()
+}
+
+fn sha256(file: &Path) -> String {
+    pacdog_core::check::hash_file(file).unwrap().to_string()
+}
+
+#[test]
+fn bumps_and_commits() {
+    let url = serve::serve(b"new version\n".to_vec(), 1);
+    let s = Setup::new(&url);
+    s.upstream(r#"{"version": 2, "data": {"foo": {"version": "1.1"}}}"#);
+    let before = s.recipe();
+
+    let out = s.run(&["--print"]);
+    assert!(text(&out).contains("foo: 1.0 -> 1.1"), "{}", text(&out));
+    assert_eq!(s.recipe(), before);
+
+    let out = s.run(&["--build"]);
+    assert!(out.status.success(), "{}", text(&out));
+    fs::write(s.path("expected"), "new version\n").unwrap();
+    // Only the values changed. Comments and layout are as they were.
+    let want = before
+        .replace("version = \"1.0\"", "version = \"1.1\"")
+        .replace("release = 3", "release = 1")
+        .replace(&"0".repeat(64), &sha256(&s.path("expected")));
+    assert_eq!(s.recipe(), want);
+    assert_eq!(s.git(&["log", "-1", "--format=%s"]), "foo: 1.0 → 1.1\n");
+    assert_eq!(s.git(&["status", "--porcelain"]), "");
+    let config = fs::read_to_string(s.path("config-seen")).unwrap();
+    assert!(config.contains("github = \"foo/foo\""), "{config}");
+
+    assert!(text(&s.run(&[])).contains("everything is up to date"));
+}
+
+#[test]
+fn leaves_things_alone_when_it_should() {
+    let url = serve::serve(b"new\n".to_vec(), 1);
+    let s = Setup::new(&url);
+    let before = s.recipe();
+    s.upstream(r#"{"foo": "1.1rc1"}"#);
+    assert!(text(&s.run(&[])).contains("everything is up to date"));
+    s.upstream(r#"{"foo": "0.9"}"#);
+    assert!(text(&s.run(&[])).contains("everything is up to date"));
+    s.upstream("{}");
+    assert!(text(&s.run(&[])).contains("found no version of foo"));
+
+    // A new version that doesn't build is reported, not committed.
+    fs::write(s.path("repo/foo/build"), "echo broken upstream; false").unwrap();
+    s.git(&["commit", "-qam", "break it"]);
+    let out = s.run(&["--build", "foo=1.1"]);
+    assert!(!out.status.success());
+    assert!(text(&out).contains("broken upstream"), "{}", text(&out));
+    assert_eq!(s.recipe(), before);
+
+    // Somebody is working on this one.
+    fs::write(s.path("repo/foo/pkg.toml"), before.clone() + "# wip\n").unwrap();
+    let out = s.run(&["foo=1.1"]);
+    assert!(text(&out).contains("aren't committed"), "{}", text(&out));
+}
+
+#[test]
+fn a_dead_link_changes_nothing() {
+    let s = Setup::new("http://127.0.0.1:1");
+    let before = s.recipe();
+    let out = s.run(&["foo=1.1"]);
+    assert!(!out.status.success());
+    assert_eq!(s.recipe(), before);
+}
+
+/// Upstream signs its releases, and the recipe has the key.
+#[test]
+fn signatures_are_required() {
+    let s = Setup::new("http://unused");
+    let sh = |script: &str| {
+        let mut cmd = Command::new("bash");
+        cmd.args(["-euc", script])
+            .current_dir(s.tmp.path())
+            .env("GNUPGHOME", s.path("gpg"));
+        cmd.output().unwrap()
+    };
+    let made = sh(r#"
+        mkdir -m700 gpg; mkdir repo/foo/keys
+        for who in upstream mallory; do
+            gpg --batch -q --passphrase '' --quick-gen-key $who@localhost ed25519 sign never
+        done
+        gpg --batch -q --armor --export upstream@localhost > repo/foo/keys/upstream.asc
+        echo genuine > release
+        for who in upstream mallory; do
+            gpg --batch -q -u $who@localhost --armor --detach-sign -o $who.sig release
+        done
+        gpgconf --kill all
+    "#);
+    if !made.status.success() {
+        eprintln!("skipped: {}", text(&made));
+        return;
+    }
+    for (signer, good) in [("mallory", false), ("upstream", true)] {
+        let url = serve::serve(fs::read(s.path("release")).unwrap(), 1);
+        let sig = serve::serve(fs::read(s.path(&format!("{signer}.sig"))).unwrap(), 1);
+        let recipe = RECIPE.replace("@url@", &url).replace(
+            "\n[update]",
+            &format!("sig = \"{sig}/foo-{{version}}.txt.asc\"\n\n[update]"),
+        );
+        fs::write(s.path("repo/foo/pkg.toml"), &recipe).unwrap();
+        s.git(&["add", "-A"]);
+        s.git(&["commit", "-qm", signer]);
+        let out = s.run(&["foo=1.1"]);
+        assert_eq!(out.status.success(), good, "{}", text(&out));
+        if good {
+            assert!(text(&out).contains("good signature"), "{}", text(&out));
+        } else {
+            assert!(text(&out).contains("no valid signature"), "{}", text(&out));
+            assert_eq!(s.recipe(), recipe);
+        }
+    }
+}

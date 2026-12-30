@@ -20,6 +20,7 @@ pub mod hooks;
 mod install;
 pub mod journal;
 pub mod meta;
+pub mod pgp;
 pub mod plan;
 pub mod recipe;
 pub mod repo;

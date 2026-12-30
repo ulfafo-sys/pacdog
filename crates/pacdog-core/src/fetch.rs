@@ -13,7 +13,8 @@ use crate::check::hash_file;
 use crate::error::{Error, IoContext, Result};
 use crate::event::{Event, Events};
 use crate::fsutil::{create_dirs, remove_any};
-use crate::recipe::{Origin, Recipe, Source};
+use crate::pgp::{self, Outcome, Signed};
+use crate::recipe::{Origin, Recipe, Source, url_filename};
 use crate::root::Root;
 use crate::types::Sha256;
 
@@ -49,6 +50,7 @@ fn fetch_source(
     let path = cached_path(root, source);
     if path.exists() {
         if hash_file(&path)? == source.sha256 {
+            check_signature(root, recipe, source, &path, events)?;
             return Ok(path);
         }
         events(Event::Warning(format!(
@@ -65,7 +67,60 @@ fn fetch_source(
         return Err(e);
     }
     fs::rename(&part, &path).at("renaming", &part)?;
+    check_signature(root, recipe, source, &path, events)?;
     Ok(path)
+}
+
+/// Checks upstream's signature, if the recipe says there is one.
+fn check_signature(
+    root: &Root,
+    recipe: &Recipe,
+    source: &Source,
+    file: &Path,
+    events: &mut Events,
+) -> Result<()> {
+    let (Some(url), Some(sig)) = (&source.sig, cached_sig_path(root, source)) else {
+        return Ok(());
+    };
+    let sig_filename = url_filename(url);
+    if !sig.exists() {
+        let part = sig.with_added_extension("part");
+        download(url, sig_filename, &part, events)?;
+        fs::rename(&part, &sig).at("renaming", &part)?;
+    }
+    let signed = Signed {
+        file,
+        filename: &source.filename,
+        sig: &sig,
+        sig_filename,
+    };
+    match pgp::verify(&signed, &recipe.keys()?, &root.sources()) {
+        Ok(Outcome::Good(_)) => {
+            events(Event::Note(format!(
+                "{} has a good signature",
+                source.filename
+            )));
+            Ok(())
+        }
+        Ok(Outcome::NoGpgv) => {
+            events(Event::Note(format!(
+                "gpgv isn't installed, so {} was only checked by its sha256",
+                source.filename
+            )));
+            Ok(())
+        }
+        Err(e) => {
+            // It may just be a damaged download. Don't hold on to it.
+            remove_any(&sig)?;
+            Err(e)
+        }
+    }
+}
+
+/// Where the signature is kept. Named after the hash of the file it's for.
+pub fn cached_sig_path(root: &Root, source: &Source) -> Option<PathBuf> {
+    let name = url_filename(source.sig.as_deref()?);
+    Some(root.sources().join(format!("{}-{name}", source.sha256)))
 }
 
 pub fn cached_path(root: &Root, source: &Source) -> PathBuf {

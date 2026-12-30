@@ -12,3 +12,7 @@ serde_json.workspace = true
 tempfile.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
+
+[[test]]
+name = "bump"
+path = "../../tests/bump.rs"
