@@ -75,7 +75,7 @@ string_type!(PkgName);
 /// An upstream version.
 ///
 /// There is no `Ord` here on purpose: `1.0` and `1.00` are different strings but the same version,
-/// so a derived `Eq` would disagree with it. Compare with [`vercmp`] or [`Evr::cmp`].
+/// so a derived `Eq` would disagree with it. Compare with [`vercmp`] or [`Evr::compare`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Version(String);
@@ -120,7 +120,7 @@ pub struct Evr {
 }
 
 impl Evr {
-    pub fn cmp(&self, other: &Evr) -> Ordering {
+    pub fn compare(&self, other: &Evr) -> Ordering {
         self.epoch
             .cmp(&other.epoch)
             .then_with(|| vercmp(self.version.as_str(), other.version.as_str()))
@@ -304,9 +304,9 @@ mod tests {
             version: v.parse().unwrap(),
             release,
         };
-        assert!(evr(0, "1.10", 1).cmp(&evr(0, "1.9", 5)).is_gt());
-        assert!(evr(0, "1.0", 2).cmp(&evr(0, "1.0", 1)).is_gt());
-        assert!(evr(1, "1.0", 1).cmp(&evr(0, "2024.1", 1)).is_gt());
+        assert!(evr(0, "1.10", 1).compare(&evr(0, "1.9", 5)).is_gt());
+        assert!(evr(0, "1.0", 2).compare(&evr(0, "1.0", 1)).is_gt());
+        assert!(evr(1, "1.0", 1).compare(&evr(0, "2024.1", 1)).is_gt());
         assert_eq!(evr(0, "1.0", 1).to_string(), "1.0-1");
         assert_eq!(evr(2, "1.0", 1).to_string(), "2:1.0-1");
     }

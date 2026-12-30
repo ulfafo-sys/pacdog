@@ -26,7 +26,7 @@ thiserror = "2"
 toml = "1"
 toml_edit = "0.25"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
-zstd = { version = "0.14", default-features = false }
+zstd = { version = "0.14", default-features = false, features = ["zstdmt"] }
 
 [profile.release]
 lto = true

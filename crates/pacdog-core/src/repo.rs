@@ -3,9 +3,11 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
+use crate::check::hash_file;
 use crate::error::{Error, IoContext, Result};
-use crate::recipe::Recipe;
+use crate::recipe::{Origin, Recipe};
 use crate::types::PkgName;
 
 #[derive(Clone, Debug, Default)]
@@ -81,5 +83,57 @@ impl Repo {
             .lines()
             .find_map(|l| l.strip_suffix(name)?.strip_suffix(' '))
             .map(str::to_owned)
+    }
+}
+
+impl Repo {
+    /// Looks for mistakes that parsing a single recipe can't catch.
+    pub fn lint(&self) -> Vec<String> {
+        let mut problems: Vec<String> = self.broken.values().cloned().collect();
+        let known =
+            |n: &PkgName| self.recipes.contains_key(n) || self.providers(n).next().is_some();
+        for recipe in self.recipes.values() {
+            let from_options = recipe
+                .options
+                .values()
+                .flat_map(|o| o.deps.iter().chain(&o.makedeps));
+            let deps = recipe
+                .deps
+                .iter()
+                .chain(&recipe.makedeps)
+                .chain(&recipe.checkdeps);
+            for dep in deps.chain(from_options).filter(|d| !known(d)) {
+                problems.push(format!(
+                    "{}: no recipe for its dependency '{dep}'",
+                    recipe.name
+                ));
+            }
+            for source in &recipe.sources {
+                let Origin::File(file) = &source.origin else {
+                    continue;
+                };
+                match hash_file(&recipe.dir.join(file)) {
+                    Ok(hash) if hash == source.sha256 => {}
+                    Ok(hash) => problems.push(format!(
+                        "{}: {file} has changed; its sha256 is now {hash}",
+                        recipe.name
+                    )),
+                    Err(e) => problems.push(format!("{}: {e}", recipe.name)),
+                }
+            }
+            for script in ["build", "check"] {
+                let path = recipe.dir.join(script);
+                // -n only parses, it doesn't run anything.
+                let result = Command::new("bash").arg("-n").arg(&path).output();
+                if path.exists()
+                    && let Ok(out) = result
+                    && !out.status.success()
+                {
+                    let why = String::from_utf8_lossy(&out.stderr);
+                    problems.push(format!("{}: {}", recipe.name, why.trim()));
+                }
+            }
+        }
+        problems
     }
 }

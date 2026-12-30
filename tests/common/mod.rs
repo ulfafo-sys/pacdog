@@ -61,6 +61,25 @@ impl System {
         cmd
     }
 
+    /// The same command as root of a user namespace, where pacdog behaves as it does for the real
+    /// root. Returns `None` on systems that don't allow it.
+    pub fn command_as_root(&self, args: &[&str]) -> Option<Command> {
+        let unshare = ["--user", "--map-auto", "--map-root-user"];
+        let works = Command::new("unshare").args(unshare).arg("true").output();
+        if !works.is_ok_and(|o| o.status.success()) {
+            eprintln!("skipped: can't become root in a user namespace here");
+            return None;
+        }
+        let plain = self.command(args);
+        let mut cmd = Command::new("unshare");
+        cmd.args(unshare)
+            .arg("--")
+            .arg(plain.get_program())
+            .args(plain.get_args());
+        cmd.current_dir(self.tmp.path());
+        Some(cmd)
+    }
+
     pub fn run(&self, args: &[&str]) -> Output {
         self.command(args).output().unwrap()
     }
@@ -143,4 +162,11 @@ fn text(out: &Output) -> (String, String) {
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
+}
+
+pub fn sha256(data: &[u8]) -> String {
+    let mut data = data;
+    pacdog_core::check::hash_reader(&mut data)
+        .unwrap()
+        .to_string()
 }

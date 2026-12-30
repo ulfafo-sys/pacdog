@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use pacdog_core::archive::Package;
 use pacdog_core::check::{self, Problem};
 use pacdog_core::db::{Db, Installed};
 use pacdog_core::files::FileList;
@@ -21,6 +22,9 @@ pub fn query(ctx: &Context, opts: &QueryOpts) -> Result<ExitCode> {
     let db = Db::new(&ctx.root);
     if opts.mode == QueryMode::Owner {
         return owner(ctx, &opts.targets);
+    }
+    if opts.package_file {
+        return package_files(ctx, opts);
     }
 
     let installed = db.installed()?;
@@ -63,6 +67,22 @@ pub fn query(ctx: &Context, opts: &QueryOpts) -> Result<ExitCode> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// `-Qp`: the same questions, asked of package files.
+fn package_files(ctx: &Context, opts: &QueryOpts) -> Result<ExitCode> {
+    for target in &opts.targets {
+        let package = Package::open(Path::new(target))?;
+        match opts.mode {
+            QueryMode::Info => {
+                info(&package.info, None);
+                say!();
+            }
+            QueryMode::Files => files(ctx, &package.info.name, &package.files),
+            _ => say!("{} {}", package.info.name, package.info.evr()),
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn filter(

@@ -20,6 +20,13 @@ pub enum Error {
     NotInstalled(PkgName),
     #[error("no recipe for '{0}'")]
     NoRecipe(PkgName),
+    #[error("building {name} failed ({why}). Last lines of {}:\n{tail}", log.display())]
+    Build {
+        name: PkgName,
+        why: String,
+        log: PathBuf,
+        tail: String,
+    },
     #[error("{0}")]
     Other(String),
 }

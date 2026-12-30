@@ -2,9 +2,12 @@
 
 mod cli;
 mod daim;
+mod ops;
+mod progress;
 mod query;
 mod ui;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Result, bail};
@@ -24,11 +27,26 @@ pub struct Context {
 
 impl Context {
     fn new(globals: Globals) -> Result<Self> {
-        let root = Root::new(globals.root.as_deref().unwrap_or("/".as_ref()))?;
-        let config = match &globals.config {
+        let mut root = Root::new(globals.root.as_deref().unwrap_or("/".as_ref()))?;
+        let mut config = match &globals.config {
             Some(path) => Config::load(path, true)?,
             None => Config::load(&root.config(), false)?,
         };
+        // The command line wins over the config file.
+        if globals.buildroot.is_some() {
+            config.build.root = globals.buildroot.clone();
+        }
+        if globals.repo.is_some() {
+            config.repo.dir = globals.repo.clone();
+        }
+        // A normal user can still build packages, just not in /var.
+        if root.is_system() && !is_root() {
+            let cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+            let home = || Some(PathBuf::from(std::env::var_os("HOME")?).join(".cache"));
+            if let Some(cache) = cache.or_else(home) {
+                root = root.with_user_cache(cache.join("pacdog"));
+            }
+        }
         Ok(Context {
             globals,
             root,
@@ -37,9 +55,14 @@ impl Context {
     }
 
     fn repo(&self) -> Result<Repo> {
-        let dir = self.globals.repo.clone().or(self.config.repo.dir.clone());
+        let dir = self.config.repo.dir.clone();
         Ok(Repo::load(&dir.unwrap_or_else(|| self.root.repo()))?)
     }
+}
+
+fn is_root() -> bool {
+    // SAFETY: geteuid can't fail and touches no memory.
+    unsafe { libc::geteuid() == 0 }
 }
 
 fn main() -> ExitCode {
@@ -71,6 +94,7 @@ fn run() -> Result<ExitCode> {
         Command::Query(opts) => query::query(&ctx, &opts),
         Command::RecipeInfo(names) => query::recipe_info(&ctx, &names),
         Command::Search(words) => query::search(&ctx, &words),
+        Command::Build(opts) => ops::build(&ctx, &opts),
         other if ctx.globals.print => {
             say!("{other:?}");
             Ok(ExitCode::SUCCESS)
