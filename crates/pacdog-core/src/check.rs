@@ -15,21 +15,24 @@ use crate::meta::PkgInfo;
 use crate::root::Root;
 use crate::types::{PkgName, RelPath, Sha256};
 
-/// Installed packages that depend on `pkg` and would have nothing else to turn to without it.
+/// Installed packages that need `pkg` and would have nothing else to turn to without it. That
+/// covers declared dependencies and the libraries their programs link against.
 pub fn required_by(pkg: &PkgInfo, installed: &Installed) -> Vec<PkgName> {
-    let satisfied_by_other = |dep: &PkgName| {
+    let others = || {
         installed
             .values()
-            .any(|m| m.pkg.name != pkg.name && m.pkg.answers_to(dep))
+            .map(|m| &m.pkg)
+            .filter(|p| p.name != pkg.name)
     };
-    installed
-        .values()
-        .filter(|m| m.pkg.name != pkg.name)
-        .filter(|m| {
-            let mut deps = m.pkg.deps.iter();
-            deps.any(|d| pkg.answers_to(d) && !satisfied_by_other(d))
-        })
-        .map(|m| m.pkg.name.clone())
+    let needs_name =
+        |dep: &PkgName| pkg.answers_to(dep) && !others().any(|other| other.answers_to(dep));
+    let needs_library = |soname: &String| {
+        pkg.sonames_provided.contains(soname)
+            && !others().any(|other| other.sonames_provided.contains(soname))
+    };
+    others()
+        .filter(|p| p.deps.iter().any(needs_name) || p.sonames_needed.iter().any(needs_library))
+        .map(|p| p.name.clone())
         .collect()
 }
 

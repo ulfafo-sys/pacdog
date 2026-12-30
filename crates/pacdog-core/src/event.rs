@@ -23,6 +23,18 @@ pub enum Event<'a> {
         name: &'a PkgName,
         path: &'a std::path::Path,
     },
+    /// `from` is the version being replaced, if any.
+    Installing {
+        name: &'a PkgName,
+        from: Option<&'a Evr>,
+        to: &'a Evr,
+    },
+    Removing {
+        name: &'a PkgName,
+    },
+    Hook {
+        description: &'a str,
+    },
     Note(String),
     Warning(String),
 }

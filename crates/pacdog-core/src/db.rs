@@ -46,6 +46,12 @@ impl<'a> Db<'a> {
         Ok(Lock(file))
     }
 
+    /// Whether some pacdog is writing right now.
+    pub fn is_locked(&self) -> bool {
+        File::open(self.root.lock())
+            .is_ok_and(|f| flock(&f, FlockOperation::NonBlockingLockShared).is_err())
+    }
+
     pub fn installed(&self) -> Result<Installed> {
         let dir = self.root.local_db();
         let mut all = Installed::new();

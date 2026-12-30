@@ -27,6 +27,13 @@ pub fn query(ctx: &Context, opts: &QueryOpts) -> Result<ExitCode> {
         return package_files(ctx, opts);
     }
 
+    if let Ok(Some(journal)) = pacdog_core::transaction::interrupted(&ctx.root)
+        && journal.current.is_some()
+        && !db.is_locked()
+    {
+        ui::warn("the last run was interrupted; the next -S, -R or -U can finish it");
+    }
+
     let installed = db.installed()?;
     let mut found = true;
     let mut selected: Vec<&Meta> = Vec::new();

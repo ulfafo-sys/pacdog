@@ -177,6 +177,22 @@ impl Staged {
         Ok(FileList(list))
     }
 
+    /// Bytes on disk. Call it after stripping.
+    pub fn size(&self, dir: &Path) -> Result<u64> {
+        let mut seen = BTreeSet::new();
+        let mut total = 0;
+        for (path, meta) in &self.paths {
+            if meta.is_file() {
+                let full = dir.join(path);
+                let now = fs::symlink_metadata(&full).at("reading", &full)?;
+                if seen.insert(now.ino()) {
+                    total += now.len();
+                }
+            }
+        }
+        Ok(total)
+    }
+
     /// Paths of files to strip: programs and shared libraries, then object files and static
     /// libraries. Hardlinks appear once.
     pub fn strippable(&self) -> (Vec<&RelPath>, Vec<&RelPath>) {

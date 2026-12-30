@@ -155,7 +155,7 @@ impl Package {
         for entry in archive.entries().at("reading", &self.path)?.skip(2) {
             let mut entry = entry.at("reading", &self.path)?;
             // RelPath refuses absolute paths and `..`.
-            let to_rel = |bytes: &[u8]| RelPath::new(OsStr::from_bytes(bytes)).map_err(&bad);
+            let to_rel = |bytes: &[u8]| RelPath::new(OsStr::from_bytes(bytes)).map_err(bad);
             let path = to_rel(&entry.path_bytes())?;
             let Some(listed) = self.files.0.get(&path) else {
                 return Err(bad(format!("{path} isn't in the package's file list")));

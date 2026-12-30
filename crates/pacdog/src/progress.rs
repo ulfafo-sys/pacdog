@@ -40,6 +40,12 @@ impl Progress {
                 let size = path.metadata().map_or(0, |m| m.len());
                 say!("  packaged {name} ({})", ui::size(size));
             }
+            Event::Installing { name, from, to } => match from {
+                Some(from) if from != to => say!("  installing {name} {to} (was {from})"),
+                _ => say!("  installing {name} {to}"),
+            },
+            Event::Removing { name } => say!("  removing {name}"),
+            Event::Hook { description } => say!("  {description}"),
             Event::Note(text) => say!("  {text}"),
             Event::Warning(text) => ui::warn(text),
         }

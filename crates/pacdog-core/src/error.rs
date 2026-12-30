@@ -27,6 +27,12 @@ pub enum Error {
         log: PathBuf,
         tail: String,
     },
+    /// Installing a package would overwrite something. Nothing has been changed.
+    #[error("{name} conflicts with files on the system:\n  {}", conflicts.join("\n  "))]
+    Conflict {
+        name: PkgName,
+        conflicts: Vec<String>,
+    },
     #[error("{0}")]
     Other(String),
 }

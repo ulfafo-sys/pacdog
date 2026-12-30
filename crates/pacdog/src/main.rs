@@ -95,6 +95,8 @@ fn run() -> Result<ExitCode> {
         Command::RecipeInfo(names) => query::recipe_info(&ctx, &names),
         Command::Search(words) => query::search(&ctx, &words),
         Command::Build(opts) => ops::build(&ctx, &opts),
+        Command::Remove(opts) => ops::remove(&ctx, &opts),
+        Command::InstallFiles(opts) => ops::install_files(&ctx, &opts),
         other if ctx.globals.print => {
             say!("{other:?}");
             Ok(ExitCode::SUCCESS)

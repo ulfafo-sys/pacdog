@@ -75,3 +75,22 @@ pub fn size(bytes: u64) -> String {
     }
     format!("{value:.1} GiB")
 }
+
+/// Asks a yes/no question where Enter means yes. No answer at all, as with input from
+/// `/dev/null`, means no.
+pub fn confirm(question: &str) -> bool {
+    let _ = write!(
+        io::stdout(),
+        "{} {question} [Y/n] ",
+        paint(Color::Blue, "::")
+    );
+    let _ = io::stdout().flush();
+    let mut answer = String::new();
+    match io::stdin().read_line(&mut answer) {
+        Ok(n) if n > 0 => matches!(answer.trim().to_lowercase().as_str(), "" | "y" | "yes"),
+        _ => {
+            say!();
+            false
+        }
+    }
+}

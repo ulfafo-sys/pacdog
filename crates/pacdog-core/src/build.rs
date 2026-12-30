@@ -114,7 +114,6 @@ impl<'a> Builder<'a> {
         }
         let files = staged.file_list(&job.pkg(), recipe)?;
         let (sonames_provided, sonames_needed) = staged.sonames();
-        let size = staged.paths.values().filter(|m| m.is_file());
         let info = PkgInfo {
             name: recipe.name.clone(),
             version: recipe.version.clone(),
@@ -123,7 +122,7 @@ impl<'a> Builder<'a> {
             summary: recipe.summary.clone(),
             url: recipe.url.clone(),
             license: recipe.license.clone(),
-            size: size.map(|m| m.len()).sum(),
+            size: staged.size(&job.pkg())?,
             built: now(),
             recipe_rev: self.recipe_rev.clone(),
             deps: recipe.runtime_deps(&options).into_iter().collect(),

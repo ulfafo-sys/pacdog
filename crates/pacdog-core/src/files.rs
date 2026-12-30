@@ -104,7 +104,7 @@ fn parse_line(line: &str) -> Result<(RelPath, FileEntry), String> {
 }
 
 /// Linux paths are bytes: they can hold tabs, newlines and invalid UTF-8.
-fn escape(s: &OsStr) -> String {
+pub(crate) fn escape(s: &OsStr) -> String {
     let mut out = String::new();
     for chunk in s.as_bytes().utf8_chunks() {
         for c in chunk.valid().chars() {
@@ -122,7 +122,7 @@ fn escape(s: &OsStr) -> String {
     out
 }
 
-fn unescape(s: &str) -> Result<OsString, String> {
+pub(crate) fn unescape(s: &str) -> Result<OsString, String> {
     let bad = || format!("bad escape in '{s}'");
     let mut out = Vec::with_capacity(s.len());
     let mut bytes = s.bytes();
