@@ -6,22 +6,103 @@ use std::process::ExitCode;
 
 use std::collections::BTreeSet;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use pacdog_core::archive::Package;
 use pacdog_core::build::Builder;
+use pacdog_core::cache;
 use pacdog_core::db::{Db, Lock};
 use pacdog_core::fetch;
 use pacdog_core::journal::Current;
 use pacdog_core::plan;
 use pacdog_core::recipe::Recipe;
 use pacdog_core::repo::Repo;
+use pacdog_core::resolve::Request;
+use pacdog_core::sonames;
+use pacdog_core::state::State;
+use pacdog_core::sync;
 use pacdog_core::transaction::{self, Action, Transaction};
 use pacdog_core::types::Reason;
 
 use crate::Context;
-use crate::cli::{BuildOpts, InstallFilesOpts, RemoveOpts};
+use crate::cli::{BuildOpts, InstallFilesOpts, RemoveOpts, SyncOpts};
 use crate::progress::{Progress, heading};
 use crate::ui::{self, list, say};
+
+/// `-S`, `-Su` and `-Sy`
+pub fn sync(ctx: &Context, opts: &SyncOpts) -> Result<ExitCode> {
+    let lock = begin(ctx)?;
+    if opts.refresh > 0 && lock.is_some() {
+        heading("Updating the recipes");
+        let mut progress = Progress::new(ctx.config.i_love_daim);
+        let mut events = |event: pacdog_core::event::Event| progress.handle(event);
+        sync::sync(&ctx.root, &ctx.config.repo, opts.refresh > 1, &mut events)?;
+    }
+    if opts.targets.is_empty() && !opts.upgrade {
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let repo = ctx.repo()?;
+    if repo.recipes.is_empty() {
+        bail!(
+            "there are no recipes in {}; sync them with -Sy",
+            repo.dir.display()
+        );
+    }
+    let builder = Builder::new(&ctx.root, &ctx.config, repo.revision());
+    let state = State::load(&ctx.root)?;
+    let broken = sonames::broken(&state.installed, |s| state.is_library_on_disk(s));
+    let request = Request {
+        targets: opts.targets.clone(),
+        upgrade: opts.upgrade,
+        needed: opts.needed,
+        reason: opts.asdeps.then_some(Reason::Dependency),
+        broken: if opts.upgrade {
+            broken.into_keys().collect()
+        } else {
+            BTreeSet::new()
+        },
+    };
+    let plan = transaction::plan_sync(&builder, &repo, &state, &request, opts.force_build)?;
+    for warning in plan.warnings {
+        ui::warn(warning);
+    }
+    let mut actions = plan.actions;
+    if opts.fetch_only {
+        actions.retain(|a| matches!(a, Action::Fetch { .. }));
+    }
+    let transaction = Transaction {
+        actions,
+        overwrite: opts.overwrite.clone(),
+        ..Default::default()
+    };
+    carry_out(ctx, &repo, &transaction, lock)
+}
+
+/// `-Sc`
+pub fn clean_cache(ctx: &Context) -> Result<ExitCode> {
+    let _lock = begin(ctx)?;
+    let installed = Db::new(&ctx.root).installed()?;
+    let doomed = cache::unneeded(&ctx.root, &ctx.repo()?, &installed, ctx.config.keep)?;
+    if doomed.is_empty() {
+        say!("  nothing to clean");
+        return Ok(ExitCode::SUCCESS);
+    }
+    for (path, size) in &doomed {
+        say!("  {:>10}  {}", ui::size(*size), path.display());
+    }
+    let total = ui::size(doomed.iter().map(|(_, size)| size).sum());
+    if ctx.globals.print {
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !ctx.globals.noconfirm && !ui::confirm(&format!("Delete these ({total})?")) {
+        return Ok(ExitCode::FAILURE);
+    }
+    for (path, _) in &doomed {
+        std::fs::remove_file(path).with_context(|| format!("deleting {}", path.display()))?;
+    }
+    say!("  freed {total}");
+    Ok(ExitCode::SUCCESS)
+}
 
 /// `-R`
 pub fn remove(ctx: &Context, opts: &RemoveOpts) -> Result<ExitCode> {
@@ -132,8 +213,10 @@ fn carry_out(
         })
         .collect();
     heading("Plan");
+    let only_fetching = actions.iter().all(|a| matches!(a, Action::Fetch { .. }));
     for action in actions {
         match action {
+            _ if only_fetching => say!("  {action}"),
             Action::Install { name, .. } if built.contains(name) => say!("  {action}  (build)"),
             Action::Install { .. } | Action::Remove { .. } => say!("  {action}"),
             Action::Fetch { .. } | Action::Build { .. } => {}

@@ -5,6 +5,7 @@
 
 pub mod archive;
 pub mod build;
+pub mod cache;
 pub mod check;
 pub mod config;
 pub mod db;
@@ -22,11 +23,14 @@ pub mod meta;
 pub mod plan;
 pub mod recipe;
 pub mod repo;
+pub mod resolve;
 pub mod root;
 mod sandbox;
 mod signals;
+pub mod sonames;
 mod staging;
 pub mod state;
+pub mod sync;
 pub mod transaction;
 pub mod types;
 pub mod version;

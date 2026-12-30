@@ -121,7 +121,8 @@ pub fn check<'a>(
                     continue;
                 }
                 let allowed = overwrite.iter().any(|g| glob::matches(g, path));
-                if was.is_none() && !allowed && !resuming {
+                let known = resuming || state.is_preserved(&real);
+                if was.is_none() && !allowed && !known {
                     conflicts.push(format!("{path} exists, and no package owns it"));
                     continue;
                 }
@@ -406,7 +407,7 @@ fn commit(root: &Root, checked: &Checked, events: &mut Events) -> Result<()> {
 /// Deletes what the old version had and the new one doesn't.
 fn delete_leftovers(
     root: &Root,
-    state: &State,
+    state: &mut State,
     checked: &Checked,
     events: &mut Events,
 ) -> Result<BTreeSet<RelPath>> {
@@ -423,9 +424,16 @@ fn delete_leftovers(
     for path in real {
         gone.0.remove(&path);
     }
-    let name = &checked.package.info.name;
-    let backup = state.installed.get(name).map(|m| &m.pkg.backup[..]);
-    delete_files(root, state, name, &gone, backup.unwrap_or_default(), events)?;
+    let info = &checked.package.info;
+    for path in state.preserve(info, &gone)? {
+        events(Event::Note(format!(
+            "keeping {path} until everything that uses it is rebuilt"
+        )));
+        gone.0.remove(&path);
+    }
+    let installed = state.installed.get(&info.name);
+    let backup = installed.map(|m| m.pkg.backup.clone()).unwrap_or_default();
+    delete_files(root, state, &info.name, &gone, &backup, events)?;
     Ok(gone.0.into_keys().collect())
 }
 

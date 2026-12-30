@@ -77,6 +77,11 @@ impl Root {
         self.state().join("journal")
     }
 
+    /// The list of old libraries that are still in use.
+    pub fn preserved(&self) -> PathBuf {
+        self.state().join("preserved")
+    }
+
     pub fn sources(&self) -> PathBuf {
         self.cache().join("sources")
     }

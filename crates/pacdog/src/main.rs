@@ -10,7 +10,7 @@ mod ui;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use pacdog_core::config::Config;
 use pacdog_core::repo::Repo;
 use pacdog_core::root::Root;
@@ -97,10 +97,8 @@ fn run() -> Result<ExitCode> {
         Command::Build(opts) => ops::build(&ctx, &opts),
         Command::Remove(opts) => ops::remove(&ctx, &opts),
         Command::InstallFiles(opts) => ops::install_files(&ctx, &opts),
-        other if ctx.globals.print => {
-            say!("{other:?}");
-            Ok(ExitCode::SUCCESS)
-        }
-        _ => bail!("that operation isn't built yet"),
+        Command::Sync(opts) => ops::sync(&ctx, &opts),
+        Command::CleanCache => ops::clean_cache(&ctx),
+        Command::Help | Command::Version => unreachable!("handled above"),
     }
 }

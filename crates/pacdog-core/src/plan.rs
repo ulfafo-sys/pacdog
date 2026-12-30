@@ -8,6 +8,7 @@ use crate::check::required_by;
 use crate::db::Installed;
 use crate::error::{Error, Result};
 use crate::meta::{Meta, PkgInfo};
+use crate::recipe::Recipe;
 use crate::transaction::Action;
 use crate::types::{PkgName, Reason};
 
@@ -146,20 +147,56 @@ fn check_deps(info: &PkgInfo, after: &Installed, provided: &BTreeSet<PkgName>) -
     )))
 }
 
-/// Whether `info` can live next to everything else. Conflicts count in both directions.
-pub fn check_conflicts(info: &PkgInfo, after: &Installed) -> Result<()> {
-    let clash = after.values().find(|m| {
-        m.pkg.name != info.name
-            && (info.conflicts.iter().any(|c| m.pkg.answers_to(c))
-                || m.pkg.conflicts.iter().any(|c| info.answers_to(c)))
-    });
-    match clash {
-        Some(other) => Err(Error::other(format!(
-            "{} and {} can't be installed together",
-            info.name, other.pkg.name
-        ))),
-        None => Ok(()),
+/// What decides whether two packages get along.
+#[derive(Clone, Copy)]
+pub struct Identity<'a> {
+    pub name: &'a PkgName,
+    pub provides: &'a [PkgName],
+    pub conflicts: &'a [PkgName],
+}
+
+impl<'a> From<&'a PkgInfo> for Identity<'a> {
+    fn from(p: &'a PkgInfo) -> Self {
+        Identity {
+            name: &p.name,
+            provides: &p.provides,
+            conflicts: &p.conflicts,
+        }
     }
+}
+
+impl<'a> From<&'a Recipe> for Identity<'a> {
+    fn from(r: &'a Recipe) -> Self {
+        Identity {
+            name: &r.name,
+            provides: &r.provides,
+            conflicts: &r.conflicts,
+        }
+    }
+}
+
+impl Identity<'_> {
+    fn rules_out(&self, other: &Identity) -> bool {
+        let mut conflicts = self.conflicts.iter();
+        conflicts.any(|c| c == other.name || other.provides.contains(c))
+    }
+}
+
+/// Checks that `package` can live next to the others. A conflict declared by either side counts.
+pub fn clash<'a>(package: Identity, others: impl Iterator<Item = Identity<'a>>) -> Result<()> {
+    for other in others.filter(|o| o.name != package.name) {
+        if package.rules_out(&other) || other.rules_out(&package) {
+            return Err(Error::other(format!(
+                "{} and {} can't be installed together",
+                package.name, other.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn check_conflicts(info: &PkgInfo, installed: &Installed) -> Result<()> {
+    clash(info.into(), installed.values().map(|m| (&m.pkg).into()))
 }
 
 #[cfg(test)]

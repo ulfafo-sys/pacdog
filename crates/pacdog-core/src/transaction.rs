@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::archive::Package;
+use crate::archive::{self, Package};
 use crate::build::Builder;
 use crate::db::{Db, Lock};
 use crate::error::{Error, Result};
@@ -15,8 +15,11 @@ use crate::hooks;
 use crate::install;
 use crate::journal::{Current, Journal};
 use crate::plan;
+use crate::recipe::Recipe;
 use crate::repo::Repo;
+use crate::resolve::{Facts, Request, resolve};
 use crate::root::Root;
+use crate::sonames;
 use crate::state::State;
 use crate::types::{Evr, PkgName, Reason, RelPath};
 
@@ -80,6 +83,83 @@ struct Runner<'a> {
     sources: BTreeMap<PkgName, Vec<PathBuf>>,
     /// Paths that changed since the hooks last ran.
     touched: BTreeSet<RelPath>,
+    /// Packages that don't need another look: broken before we started, or rebuilt since.
+    settled: BTreeSet<PkgName>,
+}
+
+/// What `-S` and `-Su` are going to do.
+#[derive(Debug, Default)]
+pub struct SyncPlan {
+    pub actions: Vec<Action>,
+    pub warnings: Vec<String>,
+}
+
+/// Plans installing or upgrading from recipes. `force_build` builds the targets even if there are
+/// packages for them in the cache.
+pub fn plan_sync(
+    builder: &Builder,
+    repo: &Repo,
+    state: &State,
+    request: &Request,
+    force_build: bool,
+) -> Result<SyncPlan> {
+    let on_disk = |s: &str| state.is_library_on_disk(s);
+    let cached = |recipe: &Recipe| {
+        if force_build && request.targets.contains(&recipe.name) {
+            return false;
+        }
+        // A package from before a library was replaced would be broken from the start.
+        builder
+            .cached(recipe)
+            .ok()
+            .flatten()
+            .is_some_and(|p| sonames::stale(&p.info, &state.installed, on_disk).is_empty())
+    };
+    let facts = Facts {
+        repo,
+        config: builder.config,
+        installed: &state.installed,
+        self_hosted: builder.is_self_hosted(),
+        cached: &cached,
+    };
+    let resolution = resolve(request, &facts)?;
+    let mut fetches = Vec::new();
+    let mut rest = Vec::new();
+    for step in resolution.steps {
+        if step.build {
+            let missing = builder.missing_deps(repo.get(&step.name)?)?;
+            if !facts.self_hosted && !missing.is_empty() {
+                let names: Vec<&str> = missing.iter().map(|n| n.as_str()).collect();
+                return Err(Error::other(format!(
+                    "{} needs packages that aren't installed in the build root {}: {}",
+                    step.name,
+                    builder.buildroot.display(),
+                    names.join(", ")
+                )));
+            }
+            fetches.push(Action::Fetch {
+                name: step.name.clone(),
+            });
+            rest.push(Action::Build {
+                name: step.name.clone(),
+                evr: step.to.clone(),
+            });
+        }
+        let file = archive::file_name(&step.name, &step.to);
+        rest.push(Action::Install {
+            package: builder.root.packages().join(file),
+            name: step.name,
+            from: step.from,
+            to: step.to,
+            reason: step.reason,
+        });
+    }
+    // Everything is fetched before the first build, so a dead link shows up right away.
+    fetches.extend(rest);
+    Ok(SyncPlan {
+        actions: fetches,
+        warnings: resolution.warnings,
+    })
 }
 
 /// Runs a transaction. If it stops partway, packages that were finished stay installed.
@@ -104,9 +184,13 @@ pub fn execute(
         journal: Journal::new(),
         sources: BTreeMap::new(),
         touched: BTreeSet::new(),
+        settled: BTreeSet::new(),
     };
+    runner.settled = runner.broken().into_keys().collect();
     runner.preflight(transaction)?;
-    let result = runner.run(transaction, events);
+    let result = runner
+        .run(transaction, events)
+        .and_then(|()| runner.release_libraries(events));
     // Whatever did get installed still needs its hooks, also after an error.
     hooks::run(root, &std::mem::take(&mut runner.touched), events);
     // If a package was caught halfway, the journal is what lets the next run finish it.
@@ -120,12 +204,18 @@ impl Runner<'_> {
     /// Finds file conflicts between packages that exist already, before changing anything.
     fn preflight(&self, transaction: &Transaction) -> Result<()> {
         let mut owners: BTreeMap<RelPath, PkgName> = BTreeMap::new();
+        let mut to_build = BTreeSet::new();
         for action in &transaction.actions {
-            let Action::Install { package, .. } = action else {
-                continue;
+            let (name, package) = match action {
+                Action::Install { name, package, .. } => (name, package),
+                Action::Build { name, .. } => {
+                    to_build.insert(name);
+                    continue;
+                }
+                _ => continue,
             };
-            if !package.exists() {
-                continue; // still to be built
+            if to_build.contains(name) {
+                continue; // whatever is in the cache is about to be replaced
             }
             let package = Package::open(package)?;
             let overwrite = &transaction.overwrite;
@@ -159,7 +249,10 @@ impl Runner<'_> {
                     reason,
                     package,
                     ..
-                } => self.install(&name, &package, reason, &transaction.overwrite, events)?,
+                } => {
+                    self.install(&name, &package, reason, &transaction.overwrite, events)?;
+                    self.rebuild_broken(&mut queue, events)?;
+                }
                 Action::Remove { name, .. } => self.remove(&name, transaction.nosave, events)?,
             }
         }
@@ -176,7 +269,70 @@ impl Runner<'_> {
             Some(sources) => sources,
             None => fetch(self.root, recipe, events)?,
         };
-        self.builder.build(recipe, &sources, events)?;
+        let package = self.builder.build(recipe, &sources, events)?;
+        let on_disk = |s: &str| self.state.is_library_on_disk(s);
+        for problem in sonames::undeclared(&package.info, &self.state.installed, on_disk) {
+            events(Event::Warning(problem));
+        }
+        Ok(())
+    }
+
+    fn broken(&self) -> BTreeMap<PkgName, Vec<String>> {
+        let on_disk = |s: &str| self.state.is_library_on_disk(s);
+        sonames::broken(&self.state.installed, on_disk)
+    }
+
+    /// If the last install replaced a library with an incompatible version, puts rebuilds of its
+    /// users at the front of the queue. Until a package has been built there's no way to know
+    /// this, so it can't be part of the plan.
+    fn rebuild_broken(&mut self, queue: &mut VecDeque<Action>, events: &mut Events) -> Result<()> {
+        let mut broken = self.broken();
+        let pending = |queue: &VecDeque<Action>, name: &PkgName| {
+            let is_it = |a: &Action| matches!(a, Action::Build { name: n, .. } if n == name);
+            queue.iter().any(is_it)
+        };
+        // Whatever will be built later in this transaction is fine.
+        broken.retain(|name, _| !self.settled.contains(name) && !pending(queue, name));
+        if broken.is_empty() {
+            return Ok(());
+        }
+        for (name, libraries) in &broken {
+            let libraries = libraries.join(", ");
+            events(Event::Note(format!(
+                "{name} has to be rebuilt: {libraries} was replaced"
+            )));
+        }
+        self.settled.extend(broken.keys().cloned());
+        if self.repo.recipes.is_empty() {
+            events(Event::Warning(
+                "there are no recipes to rebuild them from; run -Syu".into(),
+            ));
+            return Ok(());
+        }
+        let request = Request {
+            broken: broken.into_keys().collect(),
+            ..Request::default()
+        };
+        let plan = plan_sync(self.builder, self.repo, &self.state, &request, false)?;
+        for warning in plan.warnings {
+            events(Event::Warning(warning));
+        }
+        for action in plan.actions.into_iter().rev() {
+            queue.retain(|later| later != &action);
+            queue.push_front(action);
+        }
+        Ok(())
+    }
+
+    /// Deletes old libraries that were kept for packages that have been rebuilt by now.
+    fn release_libraries(&mut self, events: &mut Events) -> Result<()> {
+        for path in self.state.release()? {
+            events(Event::Note(format!(
+                "deleting {path}, nothing uses it anymore"
+            )));
+            crate::fsutil::remove_any(&self.root.path(&path))?;
+            self.touched.insert(path);
+        }
         Ok(())
     }
 
