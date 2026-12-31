@@ -3,7 +3,7 @@
 use std::fs;
 use std::process::Command;
 
-use crate::common::{System, serve};
+use crate::common::{IGNORE_HOST, System, serve};
 
 fn file(name: &str) -> String {
     format!("mkdir -p $PKGDIR/usr/share; echo $VERSION > $PKGDIR/usr/share/{name}")
@@ -74,7 +74,8 @@ fn synced(sys: &System, args: &[&str]) -> std::process::Output {
     cmd.arg("--root")
         .arg(sys.root(""))
         .arg("--noconfirm")
-        .args(args);
+        .args(args)
+        .env(IGNORE_HOST, "1");
     cmd.output().unwrap()
 }
 

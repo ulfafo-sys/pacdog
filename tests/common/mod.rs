@@ -11,6 +11,10 @@ use std::process::{Command, Output};
 mod serve;
 pub use serve::serve;
 
+/// Makes pacdog treat the running system as one it doesn't manage, so the tests also work on one
+/// that it does.
+pub const IGNORE_HOST: &str = "PACDOG_TEST_IGNORE_HOST";
+
 pub struct System {
     pub tmp: tempfile::TempDir,
 }
@@ -61,6 +65,7 @@ impl System {
         cmd.arg("--repo").arg(self.repo(""));
         cmd.arg("--noconfirm").args(args);
         cmd.current_dir(self.tmp.path());
+        cmd.env(IGNORE_HOST, "1");
         cmd
     }
 
@@ -80,6 +85,7 @@ impl System {
             .arg(plain.get_program())
             .args(plain.get_args());
         cmd.current_dir(self.tmp.path());
+        cmd.env(IGNORE_HOST, "1");
         Some(cmd)
     }
 
