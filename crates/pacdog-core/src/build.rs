@@ -15,6 +15,7 @@ use rustix::fs::{FlockOperation, flock};
 use crate::archive::{self, Package};
 use crate::config::Config;
 use crate::db::Db;
+use crate::elf;
 use crate::error::{Error, IoContext, Result};
 use crate::event::{Event, Events};
 use crate::fsutil::{create_dirs, remove_any};
@@ -345,7 +346,13 @@ impl<'a> Job<'a> {
 
     fn strip(&self, staged: &Staged, events: &mut Events) -> Result<()> {
         let (linked, unlinked) = staged.strippable();
-        for (flag, paths) in [("--strip-unneeded", linked), ("--strip-debug", unlinked)] {
+        for (flag, all) in [("--strip-unneeded", linked), ("--strip-debug", unlinked)] {
+            let mut paths = Vec::new();
+            for path in all {
+                if !elf::has_attached_data(&self.pkg().join(path))? {
+                    paths.push(path);
+                }
+            }
             for chunk in paths.chunks(200) {
                 // strip needs to write, but many libraries are installed read-only.
                 let modes: Vec<(PathBuf, fs::Permissions)> = chunk

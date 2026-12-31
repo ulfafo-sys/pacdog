@@ -146,6 +146,22 @@ fn a_failed_build_says_why() {
     );
 }
 
+/// Some programs keep data behind the end of the ELF file, and strip would remove it.
+#[test]
+fn attached_data_survives() {
+    let sys = System::new();
+    let build = "mkdir -p $PKGDIR/usr/bin; cp /usr/bin/true $PKGDIR/usr/bin/x; \
+                 printf attached >> $PKGDIR/usr/bin/x";
+    sys.recipe("x", "1", "", build);
+    sys.ok(&["-B", "x"]);
+    let path = sys.root("var/cache/pacdog/packages/x-1-1.pkg.tar.zst");
+    let tar = std::process::Command::new("tar")
+        .args(["-xOf", path.to_str().unwrap(), "usr/bin/x"])
+        .output()
+        .unwrap();
+    assert!(tar.stdout.ends_with(b"attached"));
+}
+
 #[test]
 fn options_and_tests() {
     let sys = System::new();

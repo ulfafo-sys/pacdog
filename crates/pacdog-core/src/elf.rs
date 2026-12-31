@@ -5,6 +5,7 @@ use std::path::Path;
 
 use goblin::elf::Elf;
 use goblin::elf::header::{ET_DYN, ET_EXEC};
+use goblin::elf::section_header::SHT_NOBITS;
 
 use crate::error::{IoContext, Result};
 
@@ -55,6 +56,29 @@ pub fn scan(path: &Path) -> Result<Option<Object>> {
     }))
 }
 
+/// Whether an ELF file has something behind its end, like the zip file with Tcl's own scripts or the
+/// signature of a kernel module. `strip` would cut it off.
+pub fn has_attached_data(path: &Path) -> Result<bool> {
+    let bytes = fs::read(path).at("reading", path)?;
+    let Ok(elf) = Elf::parse(&bytes) else {
+        return Ok(false); // a static library
+    };
+    let header = &elf.header;
+    let table = u64::from(header.e_shentsize).saturating_mul(elf.section_headers.len() as u64);
+    let sections = elf.section_headers.iter();
+    let end = sections
+        .filter(|s| s.sh_type != SHT_NOBITS)
+        .map(|s| s.sh_offset.saturating_add(s.sh_size))
+        .chain(
+            elf.program_headers
+                .iter()
+                .map(|p| p.p_offset.saturating_add(p.p_filesz)),
+        )
+        .chain([header.e_shoff.saturating_add(table)])
+        .max();
+    Ok(end.is_some_and(|end| end < bytes.len() as u64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,5 +94,17 @@ mod tests {
             "{needed:?}"
         );
         assert_eq!(scan(Path::new("/proc/self/status")).unwrap(), None);
+    }
+
+    #[test]
+    fn attached_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("program");
+        let mut bytes = fs::read(std::env::current_exe().unwrap()).unwrap();
+        fs::write(&file, &bytes).unwrap();
+        assert!(!has_attached_data(&file).unwrap());
+        bytes.extend(b"PK");
+        fs::write(&file, &bytes).unwrap();
+        assert!(has_attached_data(&file).unwrap());
     }
 }
