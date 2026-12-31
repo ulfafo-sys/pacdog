@@ -56,8 +56,8 @@ pub fn resolve(request: &Request, facts: &Facts) -> Result<Resolution> {
         request,
         facts,
         targets: BTreeSet::new(),
-        states: BTreeMap::new(),
-        path: Vec::new(),
+        visited: BTreeSet::new(),
+        edges: Vec::new(),
         out: Resolution::default(),
     };
     for target in &request.targets {
@@ -78,49 +78,147 @@ pub fn resolve(request: &Request, facts: &Facts) -> Result<Resolution> {
         resolver.visit(&name)?;
     }
     resolver.check_conflicts()?;
-    Ok(resolver.out)
+    let mut out = resolver.out;
+    out.steps = order(out.steps, resolver.edges)?;
+    Ok(out)
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum State {
-    InProgress,
-    Done,
+/// Why one package should come after another, most important first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Need {
+    /// It can't be built before: it needs the other one, and that isn't installed at all.
+    Must,
+    /// It needs the other one at run time. An installed version can stand in, but then the package
+    /// is built for that version: Python modules would end up in the old Python's directory.
+    Runtime,
+    /// It's built with the other one. An installed version is nearly always as good.
+    Build,
+}
+
+struct Edge {
+    from: PkgName,
+    to: PkgName,
+    need: Need,
+}
+
+/// Sorts the steps so that everything comes after what it needs. Packages can need each other in a
+/// circle, so the less important edges give way to the more important ones.
+fn order(steps: Vec<Step>, mut edges: Vec<Edge>) -> Result<Vec<Step>> {
+    let index: BTreeMap<&PkgName, usize> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (&s.name, i))
+        .collect();
+    let mut needs: Vec<Vec<usize>> = vec![Vec::new(); steps.len()];
+    edges.sort_by_key(|e| e.need);
+    for edge in &edges {
+        // Packages that nothing happens to don't matter here.
+        let (Some(&from), Some(&to)) = (index.get(&edge.from), index.get(&edge.to)) else {
+            continue;
+        };
+        match path(&needs, to, from) {
+            None => needs[from].push(to),
+            Some(back) if edge.need == Need::Must => {
+                let names: Vec<&str> = [from]
+                    .iter()
+                    .chain(&back)
+                    .map(|&i| steps[i].name.as_str())
+                    .collect();
+                return Err(Error::other(format!(
+                    "these packages need each other: {}. Turning off an option of one of them may \
+                     help, or listing one in build.provided if the system already has it",
+                    names.join(" -> ")
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    let mut sorted = Vec::new();
+    let mut seen = vec![false; steps.len()];
+    for i in 0..steps.len() {
+        place(i, &needs, &mut seen, &mut sorted);
+    }
+    let mut steps: Vec<Option<Step>> = steps.into_iter().map(Some).collect();
+    Ok(sorted.iter().filter_map(|&i| steps[i].take()).collect())
+}
+
+/// Adds a step to the list, after everything it needs. There are no circles left at this point.
+fn place(step: usize, needs: &[Vec<usize>], seen: &mut [bool], sorted: &mut Vec<usize>) {
+    if !std::mem::replace(&mut seen[step], true) {
+        for &need in &needs[step] {
+            place(need, needs, seen, sorted);
+        }
+        sorted.push(step);
+    }
+}
+
+/// A way to get from one step to another by following needs, with both ends.
+fn path(needs: &[Vec<usize>], from: usize, to: usize) -> Option<Vec<usize>> {
+    let mut came_from: Vec<Option<usize>> = vec![None; needs.len()];
+    let mut queue = vec![from];
+    while let Some(at) = queue.pop() {
+        if at == to {
+            let mut path = vec![to];
+            while path[path.len() - 1] != from {
+                path.push(came_from[path[path.len() - 1]]?);
+            }
+            path.reverse();
+            return Some(path);
+        }
+        for &next in &needs[at] {
+            if next != from && came_from[next].is_none() {
+                came_from[next] = Some(at);
+                queue.push(next);
+            }
+        }
+    }
+    None
 }
 
 struct Resolver<'a> {
     request: &'a Request,
     facts: &'a Facts<'a>,
     targets: BTreeSet<PkgName>,
-    states: BTreeMap<PkgName, State>,
-    /// How we got to the package being visited.
-    path: Vec<PkgName>,
+    visited: BTreeSet<PkgName>,
+    edges: Vec<Edge>,
     out: Resolution,
 }
 
 impl Resolver<'_> {
     fn visit(&mut self, name: &PkgName) -> Result<()> {
-        match self.states.get(name) {
-            Some(State::Done) => return Ok(()),
-            Some(State::InProgress) => return self.cycle(name),
-            None => {}
+        if !self.visited.insert(name.clone()) {
+            return Ok(());
         }
         let Some(mut step) = self.step(name)? else {
-            self.states.insert(name.clone(), State::Done);
             return Ok(());
         };
         let recipe = self.facts.repo.get(name)?;
         let options = self.facts.config.options_for(recipe)?;
-        let mut deps = recipe.runtime_deps(&options);
         step.build |= !(self.facts.cached)(recipe);
-        if step.build && self.facts.self_hosted {
-            deps.extend(recipe.build_deps(&options));
+        let builds_here = step.build && self.facts.self_hosted;
+        let mut deps = BTreeMap::new();
+        if builds_here {
+            let build_deps = recipe.build_deps(&options).into_iter();
+            deps.extend(build_deps.map(|d| (d, Need::Build)));
         }
+        let runtime_deps = recipe.runtime_deps(&options).into_iter();
+        deps.extend(runtime_deps.map(|d| (d, Need::Runtime)));
 
-        self.states.insert(name.clone(), State::InProgress);
-        self.path.push(name.clone());
-        for dep in deps {
+        for (dep, need) in deps {
             match self.pick(&dep)? {
-                Some(package) => self.visit(&package)?,
+                Some(package) => {
+                    let missing = !self.facts.installed.contains_key(&package);
+                    self.edges.push(Edge {
+                        from: name.clone(),
+                        to: package.clone(),
+                        need: if builds_here && missing {
+                            Need::Must
+                        } else {
+                            need
+                        },
+                    });
+                    self.visit(&package)?;
+                }
                 None => {
                     // Say what's wrong with the recipe, if it exists but doesn't parse.
                     self.facts.repo.get(&dep).map(drop).or_else(|e| match e {
@@ -137,8 +235,6 @@ impl Resolver<'_> {
                 }
             }
         }
-        self.path.pop();
-        self.states.insert(name.clone(), State::Done);
         self.out.steps.push(step);
         Ok(())
     }
@@ -234,7 +330,7 @@ impl Resolver<'_> {
         }
         let providers: Vec<&PkgName> = repo.providers(name).map(|r| &r.name).collect();
         let preferred = self.facts.config.prefer.get(name);
-        let planned = |p: &&&PkgName| self.targets.contains(**p) || self.states.contains_key(**p);
+        let planned = |p: &&&PkgName| self.targets.contains(**p) || self.visited.contains(**p);
         let choice = match &providers[..] {
             [] => return Ok(None),
             [only] => Some(*only),
@@ -253,23 +349,6 @@ impl Resolver<'_> {
                 names[0]
             ))
         })
-    }
-
-    /// Reached a package that's still waiting for its own dependencies.
-    fn cycle(&mut self, name: &PkgName) -> Result<()> {
-        // An installed version can stand in while the new one is built. And if builds don't use
-        // this system at all, the order doesn't matter.
-        if self.facts.installed.contains_key(name) || !self.facts.self_hosted {
-            return Ok(());
-        }
-        let start = self.path.iter().position(|p| p == name).unwrap_or(0);
-        let mut names: Vec<&str> = self.path[start..].iter().map(|p| p.as_str()).collect();
-        names.push(name.as_str());
-        Err(Error::other(format!(
-            "these packages need each other: {}. Turning off an option of one of them may help, \
-             or listing one in build.provided if the system already has it",
-            names.join(" -> ")
-        )))
     }
 
     fn check_conflicts(&self) -> Result<()> {
@@ -423,13 +502,46 @@ mod tests {
     fn cycles() {
         let w = World::new(&["x 1: a", "a 1: b", "b 1: c", "c 1: a"]);
         let err = w.sync("x").unwrap_err();
-        assert!(err.contains("a -> b -> c -> a."), "{err}");
+        assert!(err.contains("c -> a -> b -> c."), "{err}");
         // With an older version installed, that one can be used for building.
         let w = w.install("a=0.9 b=0.9 c=0.9");
         assert_eq!(names(&w.upgrade()), "c b a");
         let mut w = World::new(&["a 1: b", "b 1: a"]);
         w.foreign_buildroot = true;
         assert_eq!(w.sync("a").unwrap(), "b a");
+    }
+
+    #[test]
+    fn runtime_dependencies_decide_the_order() {
+        // As in LFS 13.1: systemd is built with jinja2, which needs python, which needs util-linux,
+        // which needs systemd. The modules have to be built for the new python.
+        let w = World::new(&[
+            "dbus 2: systemd / meson",
+            "jinja2 2: python / setuptools",
+            "meson 2: python / setuptools",
+            "python 2: util-linux",
+            "setuptools 2: python / wheel",
+            "systemd 2: util-linux / jinja2 meson",
+            "util-linux 2: systemd / meson",
+            "wheel 2: python",
+        ])
+        .install("dbus=1 jinja2=1 meson=1 python=1 setuptools=1 systemd=1 util-linux=1 wheel=1");
+        let order = names(&w.upgrade());
+        let at = |name| order.split(' ').position(|n| n == name).unwrap();
+        for (first, then) in [
+            ("util-linux", "python"),
+            ("python", "wheel"),
+            ("wheel", "setuptools"),
+            ("setuptools", "jinja2"),
+            ("setuptools", "meson"),
+            ("meson", "dbus"),
+        ] {
+            assert!(at(first) < at(then), "{first} before {then}: {order}");
+        }
+        // lib can't be built without new. That one can be built with the old tool.
+        let w =
+            World::new(&["new 1: / tool", "tool 2: lib", "lib 2: / new"]).install("tool=1 lib=1");
+        assert_eq!(w.sync("new").unwrap(), "new lib tool");
     }
 
     #[test]
