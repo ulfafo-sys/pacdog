@@ -267,3 +267,48 @@ fn brings_the_new_cargo_lock() {
         assert_eq!(s.git(&["status", "--porcelain"]), "");
     }
 }
+
+#[test]
+fn updates_the_list_of_go_modules() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir(tmp.path().join("foo-1.1")).unwrap();
+    let sum = "a.org/B v1.0.0 h1:x=\na.org/B v1.0.0/go.mod h1:y=\n";
+    fs::write(tmp.path().join("foo-1.1/go.sum"), sum).unwrap();
+    let out = Command::new("tar")
+        .arg("-czC")
+        .args([tmp.path(), "foo-1.1".as_ref()])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let s = Setup::new(&serve::serve(out.stdout, 1));
+    let recipe = s
+        .recipe()
+        .replace("foo-{version}.txt", "foo-{version}.tar.gz")
+        .replace(
+            "summary = \"x\"",
+            "summary = \"x\"\nmodules = \"go.modules\"",
+        );
+    fs::write(s.path("repo/foo/pkg.toml"), &recipe).unwrap();
+    // Nothing to download: both are listed and in the cache. The third is no longer used.
+    let cache = s.path("cache/sources");
+    fs::create_dir_all(&cache).unwrap();
+    let [zip, module] = ["zip", "mod"].map(|kind| {
+        let file = s.path(kind);
+        fs::write(&file, kind).unwrap();
+        let hash = sha256(&file);
+        let name = format!("{hash}-a.org+!b@v1.0.0.{kind}");
+        fs::rename(file, cache.join(name)).unwrap();
+        hash
+    });
+    let new = format!("{zip}  a.org/!b/@v/v1.0.0.zip\n{module}  a.org/!b/@v/v1.0.0.mod\n");
+    let old = format!("{zip}  a.org/c/@v/v1.0.0.zip\n{new}");
+    fs::write(s.path("repo/foo/go.modules"), &old).unwrap();
+    s.git(&["add", "-A"]);
+    s.git(&["commit", "-qm", "modules"]);
+
+    let out = s.run(&["foo=1.1"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let found = fs::read_to_string(s.path("repo/foo/go.modules")).unwrap();
+    assert_eq!(found, new);
+    assert_eq!(s.git(&["status", "--porcelain"]), "");
+}

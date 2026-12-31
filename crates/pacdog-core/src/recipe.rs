@@ -8,6 +8,7 @@ use serde::Deserialize;
 
 use crate::crates;
 use crate::error::{Error, IoContext, Result};
+use crate::gomods;
 use crate::types::{Evr, PkgName, RelPath, Sha256, Version};
 
 /// The option that runs `./check`. It doesn't change what gets built.
@@ -30,10 +31,12 @@ pub struct Recipe {
     pub provides: Vec<PkgName>,
     pub conflicts: Vec<PkgName>,
     pub backup: Vec<RelPath>,
-    /// Includes the crates from `crates`, which come last.
+    /// Includes the crates from `crates` and the modules from `modules`, which come last.
     pub sources: Vec<Source>,
     /// The `Cargo.lock` that lists them, relative to the recipe directory.
     pub crates: Option<RelPath>,
+    /// The list of Go modules, relative to the recipe directory.
+    pub modules: Option<RelPath>,
     pub options: BTreeMap<String, OptionDef>,
     pub perms: BTreeMap<RelPath, Perm>,
     pub strip: bool,
@@ -50,8 +53,16 @@ pub struct Source {
     /// URL of a detached PGP signature.
     pub sig: Option<String>,
     pub extract: bool,
-    /// A Rust crate, which goes to `src/vendor` for cargo.
-    pub vendored: bool,
+    /// Something for cargo or go to find, which doesn't go to `src/` itself.
+    pub vendored: Option<Vendored>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Vendored {
+    /// A Rust crate, for `src/vendor`.
+    Crate,
+    /// A part of a Go module, for `src/modules`.
+    Module,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -186,6 +197,7 @@ struct Raw {
     #[serde(default)]
     source: Vec<RawSource>,
     crates: Option<RelPath>,
+    modules: Option<RelPath>,
     #[serde(default)]
     options: BTreeMap<String, OptionDef>,
     #[serde(default)]
@@ -259,6 +271,9 @@ impl Recipe {
         if let Some(lock) = &raw.crates {
             sources.extend(crates::read(&dir.join(lock))?);
         }
+        if let Some(list) = &raw.modules {
+            sources.extend(gomods::read(&dir.join(list))?);
+        }
         let mut names = BTreeSet::new();
         if let Some(dup) = sources.iter().find(|s| !names.insert(&s.filename)) {
             return Err(format!(
@@ -296,6 +311,7 @@ impl Recipe {
             backup: raw.backup,
             sources,
             crates: raw.crates,
+            modules: raw.modules,
             options: raw.options,
             perms: raw.perms,
             strip: raw.strip,
@@ -397,7 +413,7 @@ fn source(raw: RawSource, version: &Version) -> Result<Source, String> {
         sha256: raw.sha256,
         origin,
         filename,
-        vendored: false,
+        vendored: None,
     })
 }
 

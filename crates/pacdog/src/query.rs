@@ -11,7 +11,7 @@ use pacdog_core::check::{self, Problem};
 use pacdog_core::db::{Db, Installed};
 use pacdog_core::files::FileList;
 use pacdog_core::meta::{Meta, PkgInfo};
-use pacdog_core::recipe::Recipe;
+use pacdog_core::recipe::{Recipe, Vendored};
 use pacdog_core::types::{PkgName, Reason, RelPath};
 
 use crate::Context;
@@ -252,12 +252,17 @@ pub fn recipe_info(ctx: &Context, targets: &[PkgName]) -> Result<ExitCode> {
             let text = format!("{sign}{option}  {}", def.help);
             field("Option", text.trim_end());
         }
-        for source in r.sources.iter().filter(|s| !s.vendored) {
+        for source in r.sources.iter().filter(|s| s.vendored.is_none()) {
             field("Source", &source.filename);
         }
-        let crates = r.sources.iter().filter(|s| s.vendored).count();
-        if let Some(lock) = &r.crates {
-            field("Crates", format!("{crates} from {lock}"));
+        for (label, kind, list) in [
+            ("Crates", Vendored::Crate, &r.crates),
+            ("Go Modules", Vendored::Module, &r.modules),
+        ] {
+            if let Some(list) = list {
+                let count = r.sources.iter().filter(|s| s.vendored == Some(kind));
+                field(label, format!("{} from {list}", count.count()));
+            }
         }
         let state = match installed.get(name) {
             Some(meta) => meta.pkg.evr().to_string(),

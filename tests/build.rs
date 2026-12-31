@@ -273,6 +273,31 @@ fn rust_crates() {
 }
 
 #[test]
+fn go_modules() {
+    let sys = System::new();
+    let body = b"module example.org/Demo\n";
+    let hash = sha256(body);
+    // As if it had been downloaded before.
+    let cache = sys.root("var/cache/pacdog/sources");
+    fs::create_dir_all(&cache).unwrap();
+    let file = format!("{hash}-example.org+!demo@v1.0.0.mod");
+    fs::write(cache.join(file), body).unwrap();
+
+    let build = "test $PWD = $SRCDIR; mkdir -p $PKGDIR/usr; echo $GOPROXY > $PKGDIR/usr/proxy\n\
+                 cp modules/example.org/!demo/@v/v1.0.0.mod $PKGDIR/usr/go.mod";
+    sys.recipe("app", "1", "modules = 'go.modules'", build);
+    assert!(sys.fails(&["-B", "app"]).contains("go.modules"));
+    let list = sys.repo("app/go.modules");
+    fs::write(&list, format!("{hash}  ../../etc/passwd\n")).unwrap();
+    assert!(sys.fails(&["-B", "app"]).contains("is not a Go module"));
+    fs::write(&list, format!("{hash}  example.org/!demo/@v/v1.0.0.mod\n")).unwrap();
+    assert!(sys.ok(&["-Si", "app"]).contains("1 from go.modules"));
+    sys.ok(&["-S", "app"]);
+    assert_eq!(sys.read("usr/go.mod").as_bytes(), body);
+    assert_eq!(sys.read("usr/proxy"), "file:///build/src/modules\n");
+}
+
+#[test]
 fn wrong_download_is_thrown_away() {
     let sys = System::new();
     let url = serve(b"evil".to_vec(), 1);

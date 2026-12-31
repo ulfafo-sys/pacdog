@@ -20,8 +20,9 @@ use crate::elf;
 use crate::error::{Error, IoContext, Result};
 use crate::event::{Event, Events};
 use crate::fsutil::{create_dirs, remove_any};
+use crate::gomods;
 use crate::meta::{PkgInfo, now};
-use crate::recipe::{Recipe, Source};
+use crate::recipe::{Origin, Recipe, Source, Vendored};
 use crate::root::Root;
 use crate::sandbox::{Bind, Sandbox, User};
 use crate::staging::Staged;
@@ -293,6 +294,17 @@ impl<'a> Job<'a> {
         ]
         .map(|(k, v): (&str, OsString)| (k.to_owned(), v))
         .into();
+        if self.recipe.modules.is_some() {
+            let mut proxy = OsString::from("file://");
+            proxy.push(self.inside("src").join("modules"));
+            env.extend([
+                ("GOPROXY".into(), proxy),
+                // The checksum database is on the internet. go.sum still counts.
+                ("GOSUMDB".into(), "off".into()),
+                ("GOTOOLCHAIN".into(), "local".into()),
+                ("GOFLAGS".into(), "-modcacherw -trimpath".into()),
+            ]);
+        }
         for (name, on) in options {
             let name = name.to_ascii_uppercase().replace('-', "_");
             let value = if *on { "1" } else { "0" };
@@ -307,12 +319,21 @@ impl<'a> Job<'a> {
         let src = self.dir.join("src");
         let mut workdir = None;
         let mut crates: Vec<OsString> = Vec::new();
+        let mut modules: Vec<OsString> = Vec::new();
         for (source, path) in self.recipe.sources.iter().zip(sources) {
-            if source.vendored {
-                let dir = source.filename.trim_end_matches(".crate");
-                crates.push(self.distfile(source, path).into());
-                crates.extend([dir.into(), source.sha256.to_string().into()]);
-                continue;
+            match (source.vendored, &source.origin) {
+                (Some(Vendored::Crate), _) => {
+                    let dir = source.filename.trim_end_matches(".crate");
+                    crates.push(self.distfile(source, path).into());
+                    crates.extend([dir.into(), source.sha256.to_string().into()]);
+                    continue;
+                }
+                (Some(Vendored::Module), Origin::Url(url)) => {
+                    modules.push(self.distfile(source, path).into());
+                    modules.push(url.trim_start_matches(gomods::PROXY).into());
+                    continue;
+                }
+                _ => {}
             }
             if !source.extract {
                 let to = src.join(&source.filename);
@@ -338,10 +359,12 @@ impl<'a> Job<'a> {
                 workdir = Some(self.inside("src").join(only));
             }
         }
-        if !crates.is_empty() {
-            let mut bash = Command::new("/usr/bin/bash");
-            bash.args(["-euc", crates::UNPACK, "crates"]).args(crates);
-            self.run(bash, &self.inside("src"), events)?;
+        for (script, args) in [(crates::UNPACK, crates), (gomods::UNPACK, modules)] {
+            if !args.is_empty() {
+                let mut bash = Command::new("/usr/bin/bash");
+                bash.args(["-euc", script, "vendor"]).args(args);
+                self.run(bash, &self.inside("src"), events)?;
+            }
         }
         Ok(workdir.unwrap_or_else(|| self.inside("src")))
     }

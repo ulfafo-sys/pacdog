@@ -17,6 +17,7 @@ use pacdog_core::build::Builder;
 use pacdog_core::config::Config;
 use pacdog_core::event::Event;
 use pacdog_core::fetch::{cached_path, download, fetch};
+use pacdog_core::gomods;
 use pacdog_core::recipe::{Origin, Recipe};
 use pacdog_core::repo::Repo;
 use pacdog_core::root::Root;
@@ -26,10 +27,12 @@ use toml_edit::{DocumentMut, Item, Value};
 
 const HELP: &str = "\
 usage: pacdog-bump [options] [NAME | NAME=VERSION]...
+       pacdog-bump --go-modules GO.SUM > go.modules
 
 Updates recipes to the newest upstream versions, with one commit per package.
 Without names it looks at every recipe that has an [update] section.
 NAME=VERSION sets a version yourself, without asking nvchecker.
+--go-modules makes the list of Go modules that a new recipe needs.
 
 options:
   --repo DIR       the recipe repo (default: the current directory)
@@ -52,6 +55,7 @@ struct Options {
     cache: Option<PathBuf>,
     names: Vec<PkgName>,
     versions: BTreeMap<PkgName, Version>,
+    go_sum: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -83,6 +87,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>> {
             Long("keyfile") => opts.keyfile = Some(p.value()?.into()),
             Long("config") => opts.config = Some(p.value()?.into()),
             Long("cache") => opts.cache = Some(p.value()?.into()),
+            Long("go-modules") => opts.go_sum = Some(p.value()?.into()),
             Value(v) => {
                 let text = v.string()?;
                 let name = |s: &str| s.parse::<PkgName>().map_err(|e| anyhow!(e));
@@ -106,6 +111,11 @@ fn run() -> Result<bool> {
         print!("{HELP}");
         return Ok(true);
     };
+    if let Some(path) = &opts.go_sum {
+        let go_sum = fs::read_to_string(path).with_context(|| path.display().to_string())?;
+        print!("{}", go_modules(&go_sum, "")?);
+        return Ok(true);
+    }
     let repo_dir = fs::canonicalize(&opts.repo)
         .with_context(|| format!("opening the repo {}", opts.repo.display()))?;
     let repo = Repo::load(&repo_dir)?;
@@ -193,7 +203,8 @@ fn bump(
     version: &Version,
 ) -> Result<()> {
     let mut paths = vec![old.dir.join("pkg.toml")];
-    paths.extend(old.crates.as_ref().map(|lock| old.dir.join(lock)));
+    let lists = [&old.crates, &old.modules];
+    paths.extend(lists.into_iter().flatten().map(|list| old.dir.join(list)));
     if opts.commit {
         let status = git(repo, &["status", "--porcelain", "--"], &paths)?;
         if !status.is_empty() {
@@ -258,8 +269,17 @@ fn change(
     }
 
     if let Some(lock) = &old.crates {
-        let text = new_lock(builder.root, &new, lock.as_path())?;
-        fs::write(&paths[1], text)?;
+        let name = lock.as_path().file_name().and_then(|n| n.to_str());
+        let text = upstream_file(builder.root, &new, name.unwrap_or("Cargo.lock"))?;
+        fs::write(old.dir.join(lock), text)?;
+    }
+    if let Some(list) = &old.modules {
+        let go_sum = String::from_utf8(upstream_file(builder.root, &new, "go.sum")?)?;
+        let list = old.dir.join(list);
+        let text = go_modules(&go_sum, &fs::read_to_string(&list)?)?;
+        fs::write(list, text)?;
+    }
+    if paths.len() > 1 {
         new = Recipe::parse(&doc.to_string(), &old.dir).map_err(|e| anyhow!(e))?;
     }
 
@@ -287,16 +307,38 @@ fn change(
     Ok(())
 }
 
-/// The new version's `Cargo.lock`: a source of that name, or else the one in the first tarball.
-fn new_lock(root: &Root, new: &Recipe, lock: &Path) -> Result<Vec<u8>> {
-    let name = lock.file_name().and_then(|n| n.to_str());
-    if let Some(source) = new.sources.iter().find(|s| Some(&*s.filename) == name) {
+/// The list for a `go.sum`. Modules never change, so the ones in the old list keep their checksum.
+fn go_modules(go_sum: &str, old: &str) -> Result<String> {
+    let old: BTreeMap<&str, &str> = old
+        .lines()
+        .filter_map(|l| l.split_once("  "))
+        .map(|(hash, path)| (path, hash))
+        .collect();
+    let dir = tempfile::tempdir()?;
+    let mut out = String::new();
+    for path in gomods::paths(go_sum).map_err(|e| anyhow!(e))? {
+        let hash = match old.get(&*path) {
+            Some(hash) => (*hash).to_owned(),
+            None => {
+                let url = format!("{}{path}", gomods::PROXY);
+                let to = dir.path().join("module");
+                download(&url, &path, &to, &mut |_| {})?.to_string()
+            }
+        };
+        out.push_str(&format!("{hash}  {path}\n"));
+    }
+    Ok(out)
+}
+
+/// A file from the new version: a source of that name, or else the one in the first tarball.
+fn upstream_file(root: &Root, new: &Recipe, name: &str) -> Result<Vec<u8>> {
+    if let Some(source) = new.sources.iter().find(|s| s.filename == name) {
         return Ok(fs::read(cached_path(root, source))?);
     }
     let tarball = new.sources.iter().find(|s| s.extract);
     let tarball = cached_path(
         root,
-        tarball.context("there's no tarball with a Cargo.lock")?,
+        tarball.with_context(|| format!("there's no tarball with a {name}"))?,
     );
     let tar = |args: &[&str]| -> Result<Vec<u8>> {
         let out = Command::new("tar")
@@ -313,13 +355,10 @@ fn new_lock(root: &Root, new: &Recipe, lock: &Path) -> Result<Vec<u8>> {
         Ok(out.stdout)
     };
     let list = String::from_utf8(tar(&["-t"])?)?;
-    let top = |l: &&str| l.ends_with("/Cargo.lock") && l.matches('/').count() == 1;
+    let top = |l: &&str| l.split_once('/').is_some_and(|(_, file)| file == name);
     let member = list.lines().find(top);
-    tar(&[
-        "-xO",
-        "--",
-        member.context("the new version has no Cargo.lock")?,
-    ])
+    let member = member.with_context(|| format!("the new version has no {name}"))?;
+    tar(&["-xO", "--", member])
 }
 
 /// Replaces a value and keeps the spaces and comments around it.

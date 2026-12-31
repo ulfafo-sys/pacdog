@@ -17,6 +17,7 @@ pub mod fetch;
 pub mod files;
 mod fsutil;
 mod glob;
+pub mod gomods;
 pub mod hooks;
 mod install;
 pub mod journal;

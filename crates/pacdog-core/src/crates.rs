@@ -7,7 +7,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::recipe::{Origin, Source};
+use crate::recipe::{Origin, Source, Vendored};
 use crate::types::Sha256;
 
 const CRATES_IO: [&str; 2] = [
@@ -87,7 +87,7 @@ fn parse(text: &str) -> Result<Vec<Source>, String> {
             sha256,
             sig: None,
             extract: false,
-            vendored: true,
+            vendored: Some(Vendored::Crate),
         });
     }
     Ok(sources)
