@@ -14,7 +14,9 @@ use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
+use std::ptr::null;
 
 use serde::Deserialize;
 
@@ -101,6 +103,9 @@ fn load(root: &Root) -> Result<Vec<Hook>> {
 
 /// Runs a command inside the managed root, as its root user. When pacdog runs as a normal user on
 /// a root of their own, that's the root of a user namespace.
+///
+/// A root that isn't running has an empty `/proc` and `/dev`, which many programs need, so the
+/// command sees the ones from outside. Nobody else sees them there.
 fn run_in_root(root: &Root, command: &[String]) -> Result<(), String> {
     let mut child = Command::new(&command[0]);
     child.args(&command[1..]);
@@ -108,7 +113,12 @@ fn run_in_root(root: &Root, command: &[String]) -> Result<(), String> {
     child.env("LC_ALL", "C.UTF-8").current_dir("/");
     child.stdin(Stdio::null());
 
-    let base = CString::new(root.base().as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    let cstring = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(|e| e.to_string());
+    let base = cstring(root.base())?;
+    let shared = [
+        (c"/proc", cstring(&root.base().join("proc"))?),
+        (c"/dev", cstring(&root.base().join("dev"))?),
+    ];
     let is_system = root.is_system();
     let (uid, gid) = (rustix::process::geteuid(), rustix::process::getegid());
     let uid_map = format!("0 {} 1", uid.as_raw());
@@ -120,8 +130,10 @@ fn run_in_root(root: &Root, command: &[String]) -> Result<(), String> {
                 -1 => Err(io::Error::last_os_error()),
                 _ => Ok(()),
             };
+            let mut own_mounts = false;
             if !uid.is_root() {
-                check(libc::unshare(libc::CLONE_NEWUSER))?;
+                check(libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS))?;
+                own_mounts = true;
                 for (file, data) in [
                     (c"/proc/self/setgroups", "deny"),
                     (c"/proc/self/uid_map", &uid_map),
@@ -134,6 +146,15 @@ fn run_in_root(root: &Root, command: &[String]) -> Result<(), String> {
                 }
             }
             if !is_system {
+                // Where this isn't allowed, such as in some containers, go on without.
+                own_mounts = own_mounts || libc::unshare(libc::CLONE_NEWNS) == 0;
+                let private = libc::MS_REC | libc::MS_PRIVATE;
+                if own_mounts && libc::mount(null(), c"/".as_ptr(), null(), private, null()) == 0 {
+                    for (from, to) in &shared {
+                        let bind = libc::MS_BIND | libc::MS_REC;
+                        libc::mount(from.as_ptr(), to.as_ptr(), null(), bind, null());
+                    }
+                }
                 check(libc::chroot(base.as_ptr()))?;
                 check(libc::chdir(c"/".as_ptr()))?;
             }

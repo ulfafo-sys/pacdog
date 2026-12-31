@@ -502,9 +502,16 @@ fn hooks() {
     let b = package(&sys, "b", "1", "", "mkdir -p usr/share; touch usr/share/b");
     // The hook's program isn't there yet, as on a system that's still being built.
     assert!(!sys.ok(&["-U", &a]).contains("info index"));
-    // A static program that records that it ran, inside the root.
-    let source =
-        "fn main(){ std::fs::write(\"/ran\", std::env::args().nth(1).unwrap()).unwrap(); }";
+    // A static program that records that it ran, inside the root, and could use /proc and /dev.
+    let source = r#"fn main() {
+        let exe = std::fs::read_link("/proc/self/exe").unwrap();
+        std::fs::write("/dev/null", "gone").unwrap();
+        let arg = std::env::args().nth(1).unwrap();
+        std::fs::write("/ran", format!("{} {arg}", exe.display())).unwrap();
+    }"#;
+    for dir in ["proc", "dev"] {
+        fs::create_dir(sys.root(dir)).unwrap();
+    }
     fs::write(sys.tmp.path().join("h.rs"), source).unwrap();
     let rustc = std::process::Command::new("rustc")
         .args([
@@ -525,7 +532,11 @@ fn hooks() {
     }
     assert!(!sys.ok(&["-U", &b]).contains("info index"));
     assert!(sys.ok(&["-R", "a"]).contains("Updating the info index"));
-    assert_eq!(sys.read("ran"), "arg");
+    assert_eq!(sys.read("ran"), "/usr/bin/hook arg");
+    // They're only there for the hook.
+    for dir in ["proc", "dev"] {
+        assert_eq!(fs::read_dir(sys.root(dir)).unwrap().count(), 0, "{dir}");
+    }
 
     fs::write(sys.root("etc/pacdog/hooks/bad.toml"), "oops").unwrap();
     let out = sys.run(&["-U", &a]);
