@@ -350,8 +350,7 @@ impl Staging<'_> {
         if self.can_chown {
             lchown(path, Some(entry.uid), Some(entry.gid)).at("changing the owner of", path)?;
         }
-        let mode = fs::Permissions::from_mode(entry.mode);
-        fs::set_permissions(path, mode).at("changing the mode of", path)
+        fs::set_permissions(path, permissions(entry)).at("changing the mode of", path)
     }
 
     /// Puts everything back. Errors don't matter here: the one that got us here is the real one.
@@ -391,8 +390,7 @@ fn commit(root: &Root, checked: &Checked, events: &mut Events) -> Result<()> {
                 if rustix::process::geteuid().is_root() {
                     lchown(&full, Some(entry.uid), Some(entry.gid)).at("changing", &full)?;
                 }
-                let mode = fs::Permissions::from_mode(entry.mode);
-                fs::set_permissions(&full, mode).at("changing", &full)?;
+                fs::set_permissions(&full, permissions(entry)).at("changing", &full)?;
             }
             Action::FileToDir => remove_any(&with_suffix(&full, ".pacdog-old"))?,
             Action::CreateDir | Action::KeepDir => {}
@@ -575,6 +573,13 @@ fn real_paths(root: &Root, files: &FileList) -> Result<HashMap<RelPath, RelPath>
         map.insert(resolver.resolve(path)?, path.clone());
     }
     Ok(map)
+}
+
+/// Root can write to a read-only directory. Everyone else, in a root of their own, has to keep
+/// write access to put files into it.
+fn permissions(entry: &FileEntry) -> fs::Permissions {
+    let writable = entry.is_dir() && !rustix::process::geteuid().is_root();
+    fs::Permissions::from_mode(entry.mode | if writable { 0o200 } else { 0 })
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {

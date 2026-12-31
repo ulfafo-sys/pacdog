@@ -249,6 +249,23 @@ fn shared_directories_stay() {
 
 /// /lib is a symlink on LFS. Nothing may replace or delete it, or what it points to.
 #[test]
+fn read_only_directories() {
+    let sys = System::new();
+    let toml = "[perms]\n'etc/fixed' = { mode = '0555' }";
+    for version in ["1", "2"] {
+        let build = format!("mkdir -p $PKGDIR/etc/fixed; echo {version} > $PKGDIR/etc/fixed/x");
+        let file = package(&sys, "fixed", version, toml, &build);
+        sys.ok(&["-U", &file]);
+        assert_eq!(sys.read("etc/fixed/x"), format!("{version}\n"));
+    }
+    // It would be 0555 with real root, who can write there anyway.
+    let mode = fs::metadata(sys.root("etc/fixed")).unwrap().permissions();
+    assert_eq!(mode.mode() & 0o7777, 0o755);
+    sys.ok(&["-R", "fixed"]);
+    assert!(!sys.exists("etc/fixed"));
+}
+
+#[test]
 fn symlinked_directories_survive() {
     let sys = System::new();
     let toml = "[lint]\ntoplevel = ['lib']";
