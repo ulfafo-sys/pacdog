@@ -221,3 +221,49 @@ fn signatures_are_required() {
         }
     }
 }
+
+#[test]
+fn brings_the_new_cargo_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lock = "version = 4\n\n[[package]]\nname = \"foo\"\nversion = \"1.1.0\"\n";
+    fs::create_dir(tmp.path().join("foo-1.1")).unwrap();
+    let tarball = |with_lock: bool| {
+        fs::write(tmp.path().join("foo-1.1/main.rs"), "").unwrap();
+        if with_lock {
+            fs::write(tmp.path().join("foo-1.1/Cargo.lock"), lock).unwrap();
+        }
+        let out = Command::new("tar")
+            .arg("-czC")
+            .args([tmp.path(), "foo-1.1".as_ref()])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        out.stdout
+    };
+    for with_lock in [false, true] {
+        let url = serve::serve(tarball(with_lock), 1);
+        let s = Setup::new(&url);
+        let recipe = s
+            .recipe()
+            .replace("foo-{version}.txt", "foo-{version}.tar.gz")
+            .replace(
+                "summary = \"x\"",
+                "summary = \"x\"\ncrates  = \"Cargo.lock\"",
+            );
+        fs::write(s.path("repo/foo/pkg.toml"), &recipe).unwrap();
+        fs::write(s.path("repo/foo/Cargo.lock"), "version = 4\n").unwrap();
+        s.git(&["add", "-A"]);
+        s.git(&["commit", "-qm", "crates"]);
+
+        let out = s.run(&["foo=1.1"]);
+        assert_eq!(out.status.success(), with_lock, "{}", text(&out));
+        let found = fs::read_to_string(s.path("repo/foo/Cargo.lock")).unwrap();
+        if with_lock {
+            assert_eq!(found, lock);
+        } else {
+            assert!(text(&out).contains("no Cargo.lock"), "{}", text(&out));
+            assert_eq!((s.recipe(), &*found), (recipe, "version = 4\n"));
+        }
+        assert_eq!(s.git(&["status", "--porcelain"]), "");
+    }
+}

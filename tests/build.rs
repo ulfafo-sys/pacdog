@@ -229,6 +229,50 @@ fn sources() {
 }
 
 #[test]
+fn rust_crates() {
+    let sys = System::new();
+    let top = sys.tmp.path();
+    fs::create_dir(top.join("demo-1.0+x")).unwrap();
+    fs::write(top.join("demo-1.0+x/lib.rs"), "// demo\n").unwrap();
+    let archive = top.join("demo.crate");
+    let tar = std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .args([top, "demo-1.0+x".as_ref()])
+        .status()
+        .unwrap();
+    assert!(tar.success());
+    let body = fs::read(&archive).unwrap();
+    let hash = sha256(&body);
+    // As if it had been downloaded before.
+    let cache = sys.root("var/cache/pacdog/sources");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join(format!("{hash}-demo-1.0+x.crate")), body).unwrap();
+
+    let build = "test $PWD = $SRCDIR; mkdir -p $PKGDIR/usr\n\
+                 cp vendor/demo-1.0+x/{lib.rs,.cargo-checksum.json} .cargo/config.toml $PKGDIR/usr/";
+    sys.recipe("app", "1", "crates = 'Cargo.lock'", build);
+    assert!(sys.fails(&["-B", "app"]).contains("Cargo.lock"));
+    let lock = format!(
+        "version = 4\n[[package]]\nname = 'app'\nversion = '1.0.0'\n\
+         [[package]]\nname = 'demo'\nversion = '1.0+x'\nchecksum = '{hash}'\n\
+         source = 'registry+https://github.com/rust-lang/crates.io-index'\n"
+    );
+    fs::write(sys.repo("app/Cargo.lock"), lock).unwrap();
+    assert!(sys.ok(&["-Si", "app"]).contains("1 from Cargo.lock"));
+    sys.ok(&["-S", "app"]);
+    assert_eq!(sys.read("usr/lib.rs"), "// demo\n");
+    let checksum = format!("{{\"files\":{{}},\"package\":\"{hash}\"}}");
+    assert_eq!(sys.read("usr/.cargo-checksum.json"), checksum);
+    let config = sys.read("usr/config.toml");
+    assert!(
+        config.contains("directory = \"/build/src/vendor\""),
+        "{config}"
+    );
+}
+
+#[test]
 fn wrong_download_is_thrown_away() {
     let sys = System::new();
     let url = serve(b"evil".to_vec(), 1);

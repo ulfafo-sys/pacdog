@@ -8,6 +8,7 @@ pub mod build;
 pub mod cache;
 pub mod check;
 pub mod config;
+pub mod crates;
 pub mod db;
 pub mod elf;
 pub mod error;

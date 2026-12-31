@@ -252,8 +252,12 @@ pub fn recipe_info(ctx: &Context, targets: &[PkgName]) -> Result<ExitCode> {
             let text = format!("{sign}{option}  {}", def.help);
             field("Option", text.trim_end());
         }
-        for source in &r.sources {
+        for source in r.sources.iter().filter(|s| !s.vendored) {
             field("Source", &source.filename);
+        }
+        let crates = r.sources.iter().filter(|s| s.vendored).count();
+        if let Some(lock) = &r.crates {
+            field("Crates", format!("{crates} from {lock}"));
         }
         let state = match installed.get(name) {
             Some(meta) => meta.pkg.evr().to_string(),

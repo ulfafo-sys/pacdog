@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::crates;
 use crate::error::{Error, IoContext, Result};
 use crate::types::{Evr, PkgName, RelPath, Sha256, Version};
 
@@ -29,7 +30,10 @@ pub struct Recipe {
     pub provides: Vec<PkgName>,
     pub conflicts: Vec<PkgName>,
     pub backup: Vec<RelPath>,
+    /// Includes the crates from `crates`, which come last.
     pub sources: Vec<Source>,
+    /// The `Cargo.lock` that lists them, relative to the recipe directory.
+    pub crates: Option<RelPath>,
     pub options: BTreeMap<String, OptionDef>,
     pub perms: BTreeMap<RelPath, Perm>,
     pub strip: bool,
@@ -46,6 +50,8 @@ pub struct Source {
     /// URL of a detached PGP signature.
     pub sig: Option<String>,
     pub extract: bool,
+    /// A Rust crate, which goes to `src/vendor` for cargo.
+    pub vendored: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -179,6 +185,7 @@ struct Raw {
     backup: Vec<RelPath>,
     #[serde(default)]
     source: Vec<RawSource>,
+    crates: Option<RelPath>,
     #[serde(default)]
     options: BTreeMap<String, OptionDef>,
     #[serde(default)]
@@ -249,6 +256,9 @@ impl Recipe {
         for s in raw.source {
             sources.push(source(s, &raw.version)?);
         }
+        if let Some(lock) = &raw.crates {
+            sources.extend(crates::read(&dir.join(lock))?);
+        }
         let mut names = BTreeSet::new();
         if let Some(dup) = sources.iter().find(|s| !names.insert(&s.filename)) {
             return Err(format!(
@@ -285,6 +295,7 @@ impl Recipe {
             conflicts: raw.conflicts,
             backup: raw.backup,
             sources,
+            crates: raw.crates,
             options: raw.options,
             perms: raw.perms,
             strip: raw.strip,
@@ -386,6 +397,7 @@ fn source(raw: RawSource, version: &Version) -> Result<Source, String> {
         sha256: raw.sha256,
         origin,
         filename,
+        vendored: false,
     })
 }
 

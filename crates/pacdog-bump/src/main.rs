@@ -192,21 +192,40 @@ fn bump(
     old: &Recipe,
     version: &Version,
 ) -> Result<()> {
-    let path = old.dir.join("pkg.toml");
+    let mut paths = vec![old.dir.join("pkg.toml")];
+    paths.extend(old.crates.as_ref().map(|lock| old.dir.join(lock)));
     if opts.commit {
-        let status = git(repo, &["status", "--porcelain", "--"], Some(&path))?;
+        let status = git(repo, &["status", "--porcelain", "--"], &paths)?;
         if !status.is_empty() {
-            bail!("pkg.toml has changes that aren't committed; leaving it alone");
+            bail!("the recipe has changes that aren't committed; leaving it alone");
         }
     }
+    let before = paths.iter().map(fs::read).collect::<Result<Vec<_>, _>>()?;
+    let result = change(opts, repo, builder, old, version, &paths);
+    if result.is_err() {
+        for (path, text) in paths.iter().zip(before) {
+            fs::write(path, text)?;
+        }
+    }
+    result
+}
+
+fn change(
+    opts: &Options,
+    repo: &Path,
+    builder: &Builder,
+    old: &Recipe,
+    version: &Version,
+    paths: &[PathBuf],
+) -> Result<()> {
+    let path = &paths[0];
     let mut events = |event: Event| match event {
         Event::Note(text) => println!("  {text}"),
         Event::Warning(text) => eprintln!("warning: {text}"),
         _ => {}
     };
 
-    let before = fs::read_to_string(&path)?;
-    let mut doc: DocumentMut = before.parse()?;
+    let mut doc: DocumentMut = fs::read_to_string(path)?.parse()?;
     set(&mut doc["version"], version.as_str().into())?;
     if doc.contains_key("release") {
         set(&mut doc["release"], 1.into())?;
@@ -238,6 +257,12 @@ fn bump(
         bail!("no source URL contains the version, so there's nothing new to download");
     }
 
+    if let Some(lock) = &old.crates {
+        let text = new_lock(builder.root, &new, lock.as_path())?;
+        fs::write(&paths[1], text)?;
+        new = Recipe::parse(&doc.to_string(), &old.dir).map_err(|e| anyhow!(e))?;
+    }
+
     // A checksum only shows that we got *a* file. The signature shows it's upstream's.
     let signed = new.sources.iter().any(|s| s.sig.is_some());
     if signed && Command::new("gpgv").arg("--version").output().is_err() {
@@ -253,20 +278,48 @@ fn bump(
     Recipe::parse(&after, &old.dir).map_err(|e| anyhow!(e))?;
     let temp = path.with_extension("toml.new");
     fs::write(&temp, after)?;
-    fs::rename(&temp, &path)?;
+    fs::rename(&temp, path)?;
     if opts.commit {
         let message = format!("{}: {} → {version}", new.name, old.version);
-        if let Err(e) = git(
-            repo,
-            &["commit", "--quiet", "-m", &message, "--"],
-            Some(&path),
-        ) {
-            fs::write(&path, before)?;
-            return Err(e);
-        }
+        git(repo, &["commit", "--quiet", "-m", &message, "--"], paths)?;
         println!("  committed");
     }
     Ok(())
+}
+
+/// The new version's `Cargo.lock`: a source of that name, or else the one in the first tarball.
+fn new_lock(root: &Root, new: &Recipe, lock: &Path) -> Result<Vec<u8>> {
+    let name = lock.file_name().and_then(|n| n.to_str());
+    if let Some(source) = new.sources.iter().find(|s| Some(&*s.filename) == name) {
+        return Ok(fs::read(cached_path(root, source))?);
+    }
+    let tarball = new.sources.iter().find(|s| s.extract);
+    let tarball = cached_path(
+        root,
+        tarball.context("there's no tarball with a Cargo.lock")?,
+    );
+    let tar = |args: &[&str]| -> Result<Vec<u8>> {
+        let out = Command::new("tar")
+            .arg("-f")
+            .arg(&tarball)
+            .args(args)
+            .output()?;
+        if !out.status.success() {
+            bail!(
+                "tar failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(out.stdout)
+    };
+    let list = String::from_utf8(tar(&["-t"])?)?;
+    let top = |l: &&str| l.ends_with("/Cargo.lock") && l.matches('/').count() == 1;
+    let member = list.lines().find(top);
+    tar(&[
+        "-xO",
+        "--",
+        member.context("the new version has no Cargo.lock")?,
+    ])
 }
 
 /// Replaces a value and keeps the spaces and comments around it.
@@ -280,9 +333,9 @@ fn set(item: &mut Item, new: Value) -> Result<()> {
     Ok(())
 }
 
-fn git(repo: &Path, args: &[&str], path: Option<&Path>) -> Result<String> {
+fn git(repo: &Path, args: &[&str], paths: &[PathBuf]) -> Result<String> {
     let mut git = Command::new("git");
-    git.arg("-C").arg(repo).args(args).args(path);
+    git.arg("-C").arg(repo).args(args).args(paths);
     let out = git.output().context("running git")?;
     if !out.status.success() {
         bail!(

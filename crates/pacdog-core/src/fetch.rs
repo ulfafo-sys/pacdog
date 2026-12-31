@@ -4,6 +4,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -19,6 +20,16 @@ use crate::root::Root;
 use crate::types::Sha256;
 
 const ATTEMPTS: u32 = 3;
+
+/// Shared, so that hundreds of crates come over one connection.
+static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .user_agent(concat!("pacdog/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into()
+});
 
 /// Makes sure every source of `recipe` is present and correct. Returns their paths, in order.
 pub fn fetch(root: &Root, recipe: &Recipe, events: &mut Events) -> Result<Vec<PathBuf>> {
@@ -168,13 +179,7 @@ enum Failure {
 }
 
 fn try_download(url: &str, label: &str, to: &Path, events: &mut Events) -> Result<Sha256, Failure> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_recv_response(Some(Duration::from_secs(60)))
-        .user_agent(concat!("pacdog/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into();
-    let response = agent.get(url).call().map_err(|e| match e {
+    let response = AGENT.get(url).call().map_err(|e| match e {
         ureq::Error::StatusCode(code) if code < 500 && code != 429 => {
             Failure::Refused(format!("the server answered {code}"))
         }

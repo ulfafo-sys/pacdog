@@ -14,13 +14,14 @@ use rustix::fs::{FlockOperation, flock};
 
 use crate::archive::{self, Package};
 use crate::config::Config;
+use crate::crates;
 use crate::db::Db;
 use crate::elf;
 use crate::error::{Error, IoContext, Result};
 use crate::event::{Event, Events};
 use crate::fsutil::{create_dirs, remove_any};
 use crate::meta::{PkgInfo, now};
-use crate::recipe::Recipe;
+use crate::recipe::{Recipe, Source};
 use crate::root::Root;
 use crate::sandbox::{Bind, Sandbox, User};
 use crate::staging::Staged;
@@ -305,7 +306,14 @@ impl<'a> Job<'a> {
     fn unpack(&self, sources: &[PathBuf], events: &mut Events) -> Result<PathBuf> {
         let src = self.dir.join("src");
         let mut workdir = None;
+        let mut crates: Vec<OsString> = Vec::new();
         for (source, path) in self.recipe.sources.iter().zip(sources) {
+            if source.vendored {
+                let dir = source.filename.trim_end_matches(".crate");
+                crates.push(self.distfile(source, path).into());
+                crates.extend([dir.into(), source.sha256.to_string().into()]);
+                continue;
+            }
             if !source.extract {
                 let to = src.join(&source.filename);
                 fs::copy(path, &to).at("copying", path)?;
@@ -317,14 +325,10 @@ impl<'a> Job<'a> {
             }
             // Upstream tarballs are odd in many ways, and tar knows all of them. It runs in the
             // sandbox too, since it's handling files from the internet.
-            let tarball = if self.isolated() {
-                Path::new("/build/distfiles").join(&source.filename)
-            } else {
-                path.clone()
-            };
             let before = names(&src)?;
             let mut tar = Command::new("/usr/bin/tar");
-            tar.args(["--no-same-owner", "-xf"]).arg(tarball);
+            tar.args(["--no-same-owner", "-xf"])
+                .arg(self.distfile(source, path));
             self.run(tar, &self.inside("src"), events)?;
             let made: Vec<OsString> = names(&src)?.difference(&before).cloned().collect();
             if let [only] = &made[..]
@@ -334,7 +338,21 @@ impl<'a> Job<'a> {
                 workdir = Some(self.inside("src").join(only));
             }
         }
+        if !crates.is_empty() {
+            let mut bash = Command::new("/usr/bin/bash");
+            bash.args(["-euc", crates::UNPACK, "crates"]).args(crates);
+            self.run(bash, &self.inside("src"), events)?;
+        }
         Ok(workdir.unwrap_or_else(|| self.inside("src")))
+    }
+
+    /// Where the build sees a downloaded file.
+    fn distfile(&self, source: &Source, path: &Path) -> PathBuf {
+        if self.isolated() {
+            Path::new("/build/distfiles").join(&source.filename)
+        } else {
+            path.to_owned()
+        }
     }
 
     fn script(&self, name: &str, workdir: &Path, events: &mut Events) -> Result<()> {
