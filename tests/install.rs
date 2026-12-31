@@ -249,6 +249,24 @@ fn shared_directories_stay() {
 
 /// /lib is a symlink on LFS. Nothing may replace or delete it, or what it points to.
 #[test]
+fn packages_without_files() {
+    let sys = System::new();
+    sys.recipe(
+        "tool",
+        "1",
+        "",
+        "mkdir -p $PKGDIR/usr; echo 1 > $PKGDIR/usr/tool",
+    );
+    sys.recipe("all", "1", "deps = ['tool']", "");
+    sys.ok(&["-S", "all"]);
+    assert!(sys.exists("usr/tool"));
+    assert!(sys.ok(&["-Qk", "all"]).contains("0 problems"));
+    assert_eq!(sys.ok(&["-Qlq", "all"]), "");
+    sys.ok(&["-R", "all"]);
+    assert!(sys.exists("usr/tool"));
+}
+
+#[test]
 fn read_only_directories() {
     let sys = System::new();
     let toml = "[perms]\n'etc/fixed' = { mode = '0555' }";

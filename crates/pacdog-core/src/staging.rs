@@ -72,7 +72,9 @@ impl Staged {
                 }
             }
         }
-        if staged.paths.is_empty() {
+        // Without sources there was nothing to build: such a package only pulls in others.
+        let only_deps = recipe.sources.is_empty() && !recipe.deps.is_empty();
+        if staged.paths.is_empty() && !only_deps {
             problems.push("the build installed nothing; does it use $PKGDIR?".into());
         }
         if problems.is_empty() {
