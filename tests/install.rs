@@ -220,6 +220,50 @@ fn config_files() {
     }
 }
 
+/// A system that was built by hand has config files before pacdog comes along.
+#[test]
+fn existing_config_files_stay() {
+    let sys = System::new();
+    let conf = "backup = ['etc/a.conf', 'etc/b.conf', 'etc/c.conf']";
+    let build = |v: &str| {
+        format!("mkdir -p etc; for f in a.conf b.conf c.conf plain; do echo {v} > etc/$f; done")
+    };
+    let p1 = package(&sys, "a", "1", conf, &build("one"));
+    let p2 = package(&sys, "a", "2", conf, &build("two"));
+
+    fs::create_dir_all(sys.root("etc")).unwrap();
+    for (name, text) in [
+        ("a.conf", "mine\n"),
+        ("b.conf", "one\n"),
+        ("plain", "mine\n"),
+    ] {
+        fs::write(sys.root(&format!("etc/{name}")), text).unwrap();
+    }
+    std::os::unix::fs::symlink("a.conf", sys.root("etc/c.conf")).unwrap();
+
+    // Taking over files needs permission, for config files too.
+    let before = sys.snapshot();
+    sys.fails(&["-U", &p1]);
+    assert_eq!(sys.snapshot(), before);
+
+    // With it, everything is replaced except the config files somebody wrote.
+    let out = sys.run(&["-U", "--overwrite", "**", &p1]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("a.conf.pacnew"));
+    assert_eq!(sys.read("etc/plain"), "one\n");
+    assert_eq!(sys.read("etc/a.conf"), "mine\n");
+    assert_eq!(sys.read("etc/a.conf.pacnew"), "one\n");
+    assert!(!sys.exists("etc/b.conf.pacnew"));
+    let link = || fs::read_link(sys.root("etc/c.conf")).unwrap();
+    assert_eq!(link().to_str(), Some("a.conf"));
+
+    // From now on they're like any other config file.
+    sys.ok(&["-U", &p2]);
+    assert_eq!(sys.read("etc/a.conf"), "mine\n");
+    assert_eq!(sys.read("etc/a.conf.pacnew"), "two\n");
+    assert_eq!(sys.read("etc/b.conf"), "two\n");
+    assert_eq!(link().to_str(), Some("a.conf"));
+}
+
 #[test]
 fn shared_directories_stay() {
     let sys = System::new();

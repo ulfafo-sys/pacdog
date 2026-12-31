@@ -127,7 +127,11 @@ pub fn check<'a>(
                     continue;
                 }
                 let is_config = package.info.backup.contains(path);
-                config_action(&full, entry, was.filter(|_| is_config))?
+                if is_config && was.is_none() {
+                    adopt_action(&full, entry)?
+                } else {
+                    config_action(&full, entry, was.filter(|_| is_config))?
+                }
             }
         };
         places.insert(path.clone(), Place { real, action });
@@ -145,16 +149,31 @@ pub fn check<'a>(
     })
 }
 
+/// Decides what to do with a config file that no package installed. Somebody wrote it, for example
+/// `/etc/passwd` on a system that was built by hand, so it stays even with `--overwrite`.
+fn adopt_action(full: &Path, new: &FileEntry) -> Result<Action> {
+    let is_file = fs::symlink_metadata(full).is_ok_and(|m| m.is_file());
+    let same = is_file && Some(hash_file(full)?) == new.sha256();
+    Ok(if same {
+        Action::Replace
+    } else {
+        Action::Pacnew
+    })
+}
+
 /// Decides what to do with a file that exists. `was` is the old version of a config file.
 fn config_action(full: &Path, new: &FileEntry, was: Option<&FileEntry>) -> Result<Action> {
     let (Some(old), Some(new)) = (was.and_then(FileEntry::sha256), new.sha256()) else {
         return Ok(Action::Replace);
     };
-    if !fs::symlink_metadata(full).is_ok_and(|m| m.is_file()) {
-        return Ok(Action::Replace);
-    }
-    let disk = hash_file(full)?;
-    Ok(if disk == old || disk == new {
+    // A symlink instead of the file is an edit too.
+    let is_file = fs::symlink_metadata(full).is_ok_and(|m| m.is_file());
+    let disk = if is_file {
+        Some(hash_file(full)?)
+    } else {
+        None
+    };
+    Ok(if disk == Some(old) || disk == Some(new) {
         Action::Replace
     } else if old == new {
         Action::KeepEdited
