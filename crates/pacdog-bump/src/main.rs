@@ -39,7 +39,7 @@ options:
   --print          only show what's outdated
   --build          build each new version first, and leave out those that fail
   --no-commit      change the files, but don't commit
-  --keyfile FILE   API tokens for nvchecker (GitHub allows few requests without)
+  --keyfile FILE   API tokens for nvchecker, which are rarely needed
   --config FILE    pacdog config for --build
   --cache DIR      where downloads and builds go (default: ~/.cache/pacdog)
 ";

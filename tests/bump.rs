@@ -134,7 +134,10 @@ fn bumps_and_commits() {
     assert_eq!(s.git(&["log", "-1", "--format=%s"]), "foo: 1.0 → 1.1\n");
     assert_eq!(s.git(&["status", "--porcelain"]), "");
     let config = fs::read_to_string(s.path("config-seen")).unwrap();
-    assert!(config.contains("github = \"foo/foo\""), "{config}");
+    assert!(
+        config.contains("git = \"https://github.com/foo/foo.git\""),
+        "{config}"
+    );
 
     assert!(text(&s.run(&[])).contains("everything is up to date"));
 }

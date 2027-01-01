@@ -36,6 +36,8 @@ pub fn newest(recipes: &[&Recipe], keyfile: Option<&Path>) -> Result<BTreeMap<Pk
     let status = Command::new("nvchecker")
         .args(["--logger", "pretty", "-l", "warning", "-c"])
         .arg(&path)
+        // git would ask for a login if a repo is gone.
+        .env("GIT_TERMINAL_PROMPT", "0")
         .status()
         .context("starting nvchecker (on Arch: pacman -S nvchecker)")?;
     if !status.success() {
@@ -74,9 +76,10 @@ fn entry(update: &Update) -> Table {
     let field = |f: &Option<String>| text(f.as_deref().unwrap_or_default());
     match update.source {
         UpdateSource::Github => {
-            put("source", text("github"));
-            put("github", field(&update.repo));
-            put("use_max_tag", true.into());
+            // Not nvchecker's own GitHub source: without a token that only gets 60 answers an hour.
+            let repo = update.repo.as_deref().unwrap_or_default();
+            put("source", text("git"));
+            put("git", text(&format!("https://github.com/{repo}.git")));
         }
         UpdateSource::Gitlab => {
             put("source", text("gitlab"));
@@ -186,7 +189,7 @@ mod tests {
     fn config_entries() {
         let make = |toml: &str| entry(&toml::from_str(toml).unwrap());
         let github = make("source='github'\nrepo='a/b'\nprefix='v'\nignore=['rc','beta']");
-        assert_eq!(github["github"].as_str(), Some("a/b"));
+        assert_eq!(github["git"].as_str(), Some("https://github.com/a/b.git"));
         assert_eq!(github["exclude_regex"].as_str(), Some("(?i).*(rc|beta).*"));
         assert_eq!(github["include_regex"].as_str(), Some(r"v\d[\w.]*"));
         // Without a prefix there's no telling what the pattern is meant to match.
