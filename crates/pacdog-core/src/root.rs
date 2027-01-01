@@ -90,6 +90,11 @@ impl Root {
         self.cache().join("packages")
     }
 
+    /// What upstream's newest versions were when somebody last asked.
+    pub fn versions(&self) -> PathBuf {
+        self.cache().join("versions.json")
+    }
+
     pub fn build(&self) -> PathBuf {
         match &self.user_cache {
             Some(dir) => dir.join("build"),

@@ -37,6 +37,7 @@ options:
   --repo DIR       the recipe repo (default: the current directory)
   --all            look at every recipe that has an [update] section
   --root DIR       look at what is installed in DIR instead of /
+  --refresh        ask about everything again; answers are otherwise good for a day
   --print          only show what's outdated
   --build          build each new version first, and leave out those that fail
   --no-commit      change the files, but don't commit
@@ -50,6 +51,7 @@ struct Options {
     repo: PathBuf,
     root: PathBuf,
     all: bool,
+    refresh: bool,
     print: bool,
     build: bool,
     commit: bool,
@@ -87,6 +89,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>> {
             Long("repo") => opts.repo = p.value()?.into(),
             Long("root") => opts.root = p.value()?.into(),
             Long("all") => opts.all = true,
+            Long("refresh") => opts.refresh = true,
             Long("print") => opts.print = true,
             Long("build") => opts.build = true,
             Long("no-commit") => opts.commit = false,
@@ -134,11 +137,23 @@ fn run() -> Result<bool> {
         ok = false;
     }
 
+    // Without a home directory there's just nothing to remember the versions in.
+    let cache = match &opts.cache {
+        Some(dir) => std::path::absolute(dir).map_err(Into::into),
+        None => default_cache(),
+    };
+    let versions = match &cache {
+        Ok(dir) => Some(Root::new("/")?.with_user_cache(dir.clone()).versions()),
+        Err(_) => None,
+    };
+
     let mut newest = opts.versions.clone();
     if newest.is_empty() || !opts.names.is_empty() {
         let recipes = select(&repo, &opts)?;
         let options = upstream::Options {
             keyfile: opts.keyfile.as_deref(),
+            cache: versions.as_deref(),
+            refresh: opts.refresh,
             ..Default::default()
         };
         let found = upstream::newest(&recipes, &options)?;
@@ -149,6 +164,13 @@ fn run() -> Result<bool> {
             eprintln!("warning: {warning}");
         }
         newest.extend(found.newest);
+        if found.remembered > 0 {
+            eprintln!(
+                "{} of {} versions are from the last 24 hours; --refresh asks again",
+                found.remembered,
+                recipes.len()
+            );
+        }
     }
 
     let mut outdated = Vec::new();
@@ -172,11 +194,7 @@ fn run() -> Result<bool> {
         Some(path) => Config::load(path, true)?,
         None => Config::default(),
     };
-    let cache = match &opts.cache {
-        Some(dir) => std::path::absolute(dir)?,
-        None => default_cache()?,
-    };
-    let root = Root::new("/")?.with_user_cache(cache);
+    let root = Root::new("/")?.with_user_cache(cache?);
     let builder = Builder::new(&root, &config, repo.revision());
     for (recipe, version) in outdated {
         if let Err(e) = bump(&opts, &repo_dir, &builder, recipe, &version) {

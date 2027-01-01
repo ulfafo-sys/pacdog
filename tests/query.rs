@@ -69,6 +69,22 @@ fn listing_and_filters() {
 }
 
 #[test]
+fn searching_installed_packages() {
+    let sys = system();
+    assert_eq!(sys.ok(&["-Qs", "LIB$"]), "zlib 1.3.1-1\n    x\n");
+    assert_eq!(sys.ok(&["-Qqs", "^(curl|z)"]), "curl\nzlib\n");
+    // Every word has to match, but the description counts too.
+    assert_eq!(sys.ok(&["-Qqs", "^x$", "l"]), "curl\nzlib\n");
+    assert_eq!(sys.ok(&["-Qqse", "l"]), "curl\n");
+    sys.fails(&["-Qs", "^lib"]);
+    assert!(
+        sys.fails(&["-Qs", "(z"])
+            .contains("'(z' isn't a valid regular expression")
+    );
+    assert_eq!(sys.ok(&["-Ssq", "^c.*l$"]), "curl\n");
+}
+
+#[test]
 fn info_files_owner() {
     let sys = system();
     let info = sys.ok(&["-Qi", "zlib"]);

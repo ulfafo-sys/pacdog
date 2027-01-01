@@ -13,6 +13,7 @@ use pacdog_core::files::FileList;
 use pacdog_core::meta::{Meta, PkgInfo};
 use pacdog_core::recipe::{Recipe, Vendored};
 use pacdog_core::types::{PkgName, Reason, RelPath};
+use regex::{Regex, RegexBuilder};
 
 use crate::Context;
 use crate::cli::{QueryMode, QueryOpts};
@@ -37,10 +38,20 @@ pub fn query(ctx: &Context, opts: &QueryOpts) -> Result<ExitCode> {
     let installed = db.installed()?;
     let mut found = true;
     let mut selected: Vec<&Meta> = Vec::new();
-    if opts.targets.is_empty() {
+    let search = opts.mode == QueryMode::Search;
+    if search {
+        let words: Vec<String> = opts
+            .targets
+            .iter()
+            .map(|t| t.to_string_lossy().into_owned())
+            .collect();
+        let patterns = patterns(&words)?;
+        let matching = |m: &&Meta| matches(&patterns, &m.pkg.name, &m.pkg.summary);
+        selected.extend(installed.values().filter(matching));
+    } else if opts.targets.is_empty() {
         selected.extend(installed.values());
     }
-    for target in &opts.targets {
+    for target in opts.targets.iter().filter(|_| !search) {
         match target.to_str().and_then(|t| installed.get(t)) {
             Some(meta) => selected.push(meta),
             None => {
@@ -64,11 +75,14 @@ pub fn query(ctx: &Context, opts: &QueryOpts) -> Result<ExitCode> {
             _ => {
                 let evr = paint(Color::Green, meta.pkg.evr());
                 say!("{} {evr}", paint(Color::Bold, &meta.pkg.name));
+                if search {
+                    say!("    {}", meta.pkg.summary);
+                }
             }
         }
     }
     // Like pacman, a filter that matches nothing counts as "no".
-    let filtered = opts.explicit || opts.deps || opts.unrequired || opts.foreign;
+    let filtered = search || opts.explicit || opts.deps || opts.unrequired || opts.foreign;
     Ok(if ok && !(filtered && selected.is_empty()) {
         ExitCode::SUCCESS
     } else {
@@ -274,6 +288,24 @@ pub fn recipe_info(ctx: &Context, targets: &[PkgName]) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Search words are regular expressions, as in pacman. Case doesn't matter.
+fn patterns(words: &[String]) -> Result<Vec<Regex>> {
+    let compile = |word: &String| {
+        RegexBuilder::new(word)
+            .case_insensitive(true)
+            .build()
+            .with_context(|| format!("'{word}' isn't a valid regular expression"))
+    };
+    words.iter().map(compile).collect()
+}
+
+/// Every pattern has to match the name or the description.
+fn matches(patterns: &[Regex], name: &PkgName, summary: &str) -> bool {
+    patterns
+        .iter()
+        .all(|p| p.is_match(name.as_str()) || p.is_match(summary))
+}
+
 pub fn search(ctx: &Context, words: &[String]) -> Result<ExitCode> {
     let repo = ctx.repo()?;
     if repo.recipes.is_empty() {
@@ -288,13 +320,10 @@ pub fn search(ctx: &Context, words: &[String]) -> Result<ExitCode> {
     let installed = Db::new(&ctx.root)
         .installed()
         .context("reading the database")?;
-    let words: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
-    let matches = |r: &Recipe| {
-        let text = format!("{} {}", r.name, r.summary.to_lowercase());
-        words.iter().all(|w| text.contains(w))
-    };
+    let patterns = patterns(words)?;
+    let matching = |r: &&Recipe| matches(&patterns, &r.name, &r.summary);
     let mut code = ExitCode::FAILURE;
-    for r in repo.recipes.values().filter(|r| matches(r)) {
+    for r in repo.recipes.values().filter(matching) {
         code = ExitCode::SUCCESS;
         if ctx.globals.quiet {
             say!("{}", r.name);

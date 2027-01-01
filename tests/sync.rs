@@ -92,12 +92,19 @@ fn installing_tells_about_newer_versions() {
     run(&["-Su"]);
     run(&["-S", "--print", "app"]);
     assert!(!asked.exists());
+    // The answers are good for a day.
+    let err = run(&["-S", "app"]);
+    assert!(err.contains("app 2 is out"), "{err}");
+    assert!(!asked.exists());
+    let cache = sys.root("var/cache/pacdog/versions.json");
+    fs::write(&cache, "damaged").unwrap();
     run(&["-S", "app"]);
     let config = fs::read_to_string(&asked).unwrap();
     assert!(config.contains("[app]") && !config.contains("[lib]"));
 
     // No answer is no reason to stop.
     nvchecker("echo noise >&2; exit 3");
+    fs::remove_file(&cache).unwrap();
     let err = run(&["-S", "app"]);
     assert!(err.contains("couldn't look for newer versions"), "{err}");
     assert!(!err.contains("noise"), "{err}");

@@ -199,8 +199,23 @@ fn looks_at_what_is_installed() {
 
     // By name it doesn't matter what's installed.
     assert_eq!(text(&run(&["bar"])), "bar: 1.0 -> 1.1\n");
+    // By now it knows about both, until told to ask again.
+    fs::remove_file(s.path("config-seen")).unwrap();
+    let both = "bar: 1.0 -> 1.1\nfoo: 1.0 -> 1.1\n";
     let all = text(&run(&["--all"]));
-    assert_eq!(all, "bar: 1.0 -> 1.1\nfoo: 1.0 -> 1.1\n");
+    assert!(all.starts_with(both), "{all}");
+    assert!(all.contains("2 of 2 versions are from the last 24 hours"));
+    assert!(!s.path("config-seen").exists());
+    assert_eq!(text(&run(&["--all", "--refresh"])), both);
+    assert!(asked().contains("[foo]") && asked().contains("[bar]"));
+    // A different question needs a new answer.
+    fs::write(
+        s.path("repo/bar/pkg.toml"),
+        bar.replace("bar/bar", "bar/new"),
+    )
+    .unwrap();
+    run(&["--all"]);
+    assert!(!asked().contains("[foo]") && asked().contains("[bar]"));
 }
 
 #[test]
@@ -211,9 +226,9 @@ fn leaves_things_alone_when_it_should() {
     s.upstream(r#"{"foo": "1.1rc1"}"#);
     assert!(text(&s.run(&["--all"])).contains("everything is up to date"));
     s.upstream(r#"{"foo": "0.9"}"#);
-    assert!(text(&s.run(&["--all"])).contains("everything is up to date"));
+    assert!(text(&s.run(&["--all", "--refresh"])).contains("everything is up to date"));
     s.upstream("{}");
-    assert!(text(&s.run(&["--all"])).contains("found no version of foo"));
+    assert!(text(&s.run(&["--all", "--refresh"])).contains("found no version of foo"));
 
     // A new version that doesn't build is reported, not committed.
     fs::write(s.path("repo/foo/build"), "echo broken upstream; false").unwrap();

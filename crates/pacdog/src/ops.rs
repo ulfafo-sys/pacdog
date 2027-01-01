@@ -73,7 +73,7 @@ pub fn sync(ctx: &Context, opts: &SyncOpts) -> Result<ExitCode> {
         actions.retain(|a| matches!(a, Action::Fetch { .. }));
     }
     if lock.is_some() {
-        look_upstream(&builder, &repo, &actions, opts);
+        look_upstream(ctx, &builder, &repo, &actions, opts);
     }
     let transaction = Transaction {
         actions,
@@ -86,7 +86,13 @@ pub fn sync(ctx: &Context, opts: &SyncOpts) -> Result<ExitCode> {
 /// Tells which of the packages being installed have a newer version upstream. `pacdog-bump` only
 /// keeps an eye on what's installed already, so the recipes of other packages can be old. This is
 /// no reason to stop: without an answer, it's the recipe's version as always.
-fn look_upstream(builder: &Builder, repo: &Repo, actions: &[Action], opts: &SyncOpts) {
+fn look_upstream(
+    ctx: &Context,
+    builder: &Builder,
+    repo: &Repo,
+    actions: &[Action],
+    opts: &SyncOpts,
+) {
     let recipes: Vec<&Recipe> = actions
         .iter()
         .filter_map(|action| match action {
@@ -100,11 +106,14 @@ fn look_upstream(builder: &Builder, repo: &Repo, actions: &[Action], opts: &Sync
         return;
     }
     heading("Looking for newer versions");
+    let cache = ctx.root.versions();
     let found = builder.build_user().and_then(|user| {
         let options = upstream::Options {
             user,
             limit: Some(Duration::from_secs(30)),
             quiet: true,
+            cache: Some(&cache),
+            refresh: opts.refresh > 1,
             ..Default::default()
         };
         upstream::newest(&recipes, &options)
@@ -122,6 +131,9 @@ fn look_upstream(builder: &Builder, repo: &Repo, actions: &[Action], opts: &Sync
                 recipe.name, recipe.version
             ));
         }
+    }
+    for warning in found.warnings {
+        ui::warn(warning);
     }
     if !found.missing.is_empty() {
         let missing = list(found.missing);

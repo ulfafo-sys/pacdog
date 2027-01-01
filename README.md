@@ -83,6 +83,8 @@ Recipes of packages that aren't installed can therefore be old. `pacdog -S` look
 of what it's about to install, and tells you before it asks to go on. It installs the recipe's
 version either way.
 
+Both remember each answer for a day. `pacdog-bump --refresh` and `pacdog -Syy` ask again.
+
 It needs `nvchecker`, `git` and `gpgv`. To get a list every week in `/var/log/pacdog-updates.log`,
 without changing anything:
 

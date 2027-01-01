@@ -15,7 +15,7 @@ usage: pacdog <operation> [options] [targets]
 operations:
   -S  build and install from recipes
         -y refresh the recipe repo   -u upgrade everything   -w fetch sources only
-        -i show a recipe             -s search               -c clean the package cache
+        -i show a recipe             -s search (regex)       -c clean the package cache
         -f build even if cached      --needed skip what's up to date
         --asdeps install as a dependency
         --overwrite GLOB replace files no package owns
@@ -24,6 +24,7 @@ operations:
         -c also remove packages that depend on it
         -n don't keep edited config files as .pacsave
   -Q  query installed packages
+        -s search names and descriptions (regex)
         -i info   -l files   -o owner of a file   -k check files   -p read a package file
         -e explicitly installed   -d dependencies   -t not needed by anything   -m no recipe
   -D  change why packages are installed, which decides what -Rs removes
@@ -115,6 +116,8 @@ pub struct QueryOpts {
 pub enum QueryMode {
     #[default]
     List,
+    /// The targets are regular expressions.
+    Search,
     Info,
     Files,
     Owner,
@@ -292,6 +295,7 @@ impl Raw {
 
     fn query(&mut self) -> Result<Command> {
         let modes = [
+            ('s', QueryMode::Search),
             ('i', QueryMode::Info),
             ('l', QueryMode::Files),
             ('o', QueryMode::Owner),
@@ -301,7 +305,7 @@ impl Raw {
         for (c, m) in modes {
             if self.flag(c) {
                 if mode != QueryMode::List {
-                    bail!("only one of -i, -l, -o and -k can be used at a time");
+                    bail!("only one of -s, -i, -l, -o and -k can be used at a time");
                 }
                 mode = m;
             }
@@ -318,7 +322,12 @@ impl Raw {
         if opts.targets.is_empty() && (opts.package_file || mode == QueryMode::Owner) {
             bail!("no targets given");
         }
-        if opts.package_file && matches!(mode, QueryMode::Owner | QueryMode::Check) {
+        if opts.package_file
+            && matches!(
+                mode,
+                QueryMode::Search | QueryMode::Owner | QueryMode::Check
+            )
+        {
             bail!("-p only works with -i and -l");
         }
         Ok(Command::Query(opts))
@@ -391,6 +400,10 @@ mod tests {
             panic!()
         };
         assert!(q.deps && q.unrequired);
+        let Command::Query(q) = cmd("-Qse ^py").unwrap() else {
+            panic!()
+        };
+        assert!(q.mode == QueryMode::Search && q.explicit && q.targets == ["^py"]);
     }
 
     #[test]
@@ -425,6 +438,8 @@ mod tests {
         assert!(err("-S Bad").contains("may only contain"));
         assert!(err("-S --nope x").contains("--nope"));
         assert!(err("-Qip").contains("no targets"));
+        assert!(err("-Qsl x").contains("only one of"));
+        assert!(err("-Qsp x").contains("-p only works"));
         assert!(err("-Sc x").contains("unexpected argument"));
     }
 }

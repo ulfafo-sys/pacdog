@@ -7,14 +7,19 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
 
 use crate::error::{Error, IoContext, Result};
+use crate::fsutil::{create_dirs, write_atomic};
 use crate::recipe::{Recipe, Update, UpdateSource};
 use crate::types::{PkgName, Version};
 use crate::version::vercmp;
+
+/// How many seconds an answer is good for.
+const FRESH: u64 = 24 * 60 * 60;
 
 /// How to run nvchecker.
 #[derive(Default)]
@@ -27,6 +32,10 @@ pub struct Options<'a> {
     pub limit: Option<Duration>,
     /// Hide what nvchecker itself has to say.
     pub quiet: bool,
+    /// The file that remembers the answers for a day.
+    pub cache: Option<&'a Path>,
+    /// Ask about everything again, whatever the cache says.
+    pub refresh: bool,
 }
 
 #[derive(Debug, Default)]
@@ -36,6 +45,28 @@ pub struct Found {
     /// Packages nvchecker couldn't find a version for.
     pub missing: Vec<PkgName>,
     pub warnings: Vec<String>,
+    /// How many of the answers came from the cache.
+    pub remembered: usize,
+}
+
+/// One answer in the cache.
+#[derive(Debug, Deserialize, Serialize)]
+struct Answer {
+    /// What was asked. If a recipe's `[update]` section changes, the old answer is worthless.
+    question: String,
+    version: String,
+    /// Seconds since 1970.
+    checked: u64,
+}
+
+type Answers = BTreeMap<String, Answer>;
+
+impl Answer {
+    fn is_fresh(&self, question: &str, now: u64) -> bool {
+        // An answer from the future means that the clock was wrong.
+        let age = now.checked_sub(self.checked);
+        self.question == question && age.is_some_and(|age| age < FRESH)
+    }
 }
 
 /// Whether upstream's version is newer than the recipe's.
@@ -51,43 +82,65 @@ pub fn is_available() -> bool {
 
 /// Recipes without an `[update]` section are skipped.
 pub fn newest(recipes: &[&Recipe], options: &Options) -> Result<Found> {
-    let dir = tempfile::tempdir().at("creating", std::env::temp_dir())?;
-    let result = dir.path().join("newest.json");
-    let mut config = Table::new();
-    let mut general = Table::new();
-    // nvchecker only saves what it found if it's also told where the old versions are.
-    let old = dir.path().join("oldest.json");
-    general.insert("oldver".into(), text(&old.to_string_lossy()));
-    general.insert("newver".into(), text(&result.to_string_lossy()));
-    if let Some(keyfile) = options.keyfile {
-        let keyfile = std::path::absolute(keyfile).at("opening", keyfile)?;
-        general.insert("keyfile".into(), text(&keyfile.to_string_lossy()));
-    }
-    config.insert("__config__".into(), Value::Table(general));
-    for recipe in recipes {
-        if let Some(update) = &recipe.update {
-            config.insert(recipe.name.to_string(), Value::Table(entry(update)));
-        }
-    }
-    let path = dir.path().join("nvchecker.toml");
-    let config = toml::to_string(&config).map_err(|e| Error::invalid(&path, e))?;
-    fs::write(&path, config).at("writing", &path)?;
-
-    let status = run(dir.path(), &path, options)?;
-    if !status.success() {
-        return Err(Error::other(format!("nvchecker failed ({status})")));
-    }
-    let json = fs::read_to_string(&result).at("reading", &result)?;
-    let json = parse(&json)
-        .ok_or_else(|| Error::other("nvchecker's results look different than expected"))?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.unwrap_or_default().as_secs();
+    // It's only a cache, so a damaged one counts as empty.
+    let mut answers: Answers = options
+        .cache
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|json| serde_json::from_slice(&json).ok())
+        .unwrap_or_default();
 
     let mut found = Found::default();
+    let mut versions = BTreeMap::new();
+    let mut questions = BTreeMap::new();
+    let mut open = Table::new();
+    for recipe in recipes {
+        let Some(update) = &recipe.update else {
+            continue;
+        };
+        let name = recipe.name.to_string();
+        let entry = entry(update);
+        let question = entry.to_string();
+        match answers.get(&name) {
+            Some(answer) if !options.refresh && answer.is_fresh(&question, now) => {
+                versions.insert(name, answer.version.clone());
+                found.remembered += 1;
+            }
+            _ => {
+                open.insert(name.clone(), Value::Table(entry));
+                questions.insert(name, question);
+            }
+        }
+    }
+    if !open.is_empty() {
+        let new = ask(open, options)?;
+        for (name, question) in questions {
+            if let Some(version) = new.get(&name) {
+                let answer = Answer {
+                    question,
+                    version: version.clone(),
+                    checked: now,
+                };
+                answers.insert(name, answer);
+            }
+        }
+        versions.extend(new);
+        if let Some(path) = options.cache
+            && let Err(e) = save(path, &answers)
+        {
+            found
+                .warnings
+                .push(format!("couldn't remember the versions: {e}"));
+        }
+    }
+
     for recipe in recipes {
         let name = &recipe.name;
         let Some(update) = &recipe.update else {
             continue;
         };
-        let Some(version) = json.get(name.as_str()) else {
+        let Some(version) = versions.get(name.as_str()) else {
             found.missing.push(name.clone());
             continue;
         };
@@ -105,6 +158,42 @@ pub fn newest(recipes: &[&Recipe], options: &Options) -> Result<Found> {
         }
     }
     Ok(found)
+}
+
+fn save(path: &Path, answers: &Answers) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        create_dirs(dir)?;
+    }
+    let json = serde_json::to_vec_pretty(answers).map_err(|e| Error::invalid(path, e))?;
+    write_atomic(path, &json)
+}
+
+/// Runs nvchecker on these sections of its config.
+fn ask(sections: Table, options: &Options) -> Result<BTreeMap<String, String>> {
+    let dir = tempfile::tempdir().at("creating", std::env::temp_dir())?;
+    let result = dir.path().join("newest.json");
+    let mut config = Table::new();
+    let mut general = Table::new();
+    // nvchecker only saves what it found if it's also told where the old versions are.
+    let old = dir.path().join("oldest.json");
+    general.insert("oldver".into(), text(&old.to_string_lossy()));
+    general.insert("newver".into(), text(&result.to_string_lossy()));
+    if let Some(keyfile) = options.keyfile {
+        let keyfile = std::path::absolute(keyfile).at("opening", keyfile)?;
+        general.insert("keyfile".into(), text(&keyfile.to_string_lossy()));
+    }
+    config.insert("__config__".into(), Value::Table(general));
+    config.extend(sections);
+    let path = dir.path().join("nvchecker.toml");
+    let config = toml::to_string(&config).map_err(|e| Error::invalid(&path, e))?;
+    fs::write(&path, config).at("writing", &path)?;
+
+    let status = run(dir.path(), &path, options)?;
+    if !status.success() {
+        return Err(Error::other(format!("nvchecker failed ({status})")));
+    }
+    let json = fs::read_to_string(&result).at("reading", &result)?;
+    parse(&json).ok_or_else(|| Error::other("nvchecker's results look different than expected"))
 }
 
 /// Runs nvchecker with the config in `dir`, a directory of its own.
@@ -274,6 +363,20 @@ mod tests {
         assert_eq!(old, new.unwrap());
         assert_eq!(old["zlib"], "1.3.2");
         assert!(parse("[]").is_none());
+    }
+
+    #[test]
+    fn answers_get_old() {
+        let answer = Answer {
+            question: "q".into(),
+            version: "1".into(),
+            checked: 1_000_000,
+        };
+        assert!(answer.is_fresh("q", 1_000_000));
+        assert!(answer.is_fresh("q", 1_000_000 + FRESH - 1));
+        assert!(!answer.is_fresh("q", 1_000_000 + FRESH));
+        assert!(!answer.is_fresh("q", 999_999));
+        assert!(!answer.is_fresh("other", 1_000_000));
     }
 
     #[test]
