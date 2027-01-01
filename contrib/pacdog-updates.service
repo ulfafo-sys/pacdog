@@ -1,0 +1,15 @@
+[Unit]
+Description=Check for new upstream versions of the packages
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=pacdog
+ExecStart=/usr/bin/pacdog-bump --repo /var/lib/pacdog/repos/main --print
+# The list ends up here. Problems go to the journal.
+StandardOutput=truncate:/var/log/pacdog-updates.log
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict

@@ -1,8 +1,0 @@
-[Unit]
-Description=Update the pacdog recipes to new upstream versions
-Wants=network-online.target
-After=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=%h/.local/bin/pacdog-bump --repo %h/pacdog-recipes

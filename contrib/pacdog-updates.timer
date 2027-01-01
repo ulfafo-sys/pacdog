@@ -1,9 +1,10 @@
 [Unit]
-Description=Look for new upstream versions every week
+Description=Check for new upstream versions every week
 
 [Timer]
 OnCalendar=weekly
 Persistent=true
+RandomizedDelaySec=15min
 
 [Install]
 WantedBy=timers.target

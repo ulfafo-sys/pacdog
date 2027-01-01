@@ -33,8 +33,13 @@ system in `DIR` instead.
     cargo static
 
 This makes `target/x86_64-unknown-linux-musl/release/pacdog`, a single static binary that can't be
-broken by a library upgrade. It needs Rust's musl target and `musl-gcc`; on Arch those are the
-packages `rust-musl` and `musl`. Copy it to `/usr/bin`, and `contrib/pacdog.toml` to `/etc`.
+broken by a library upgrade. It needs Rust's musl target and `musl-gcc`. Those are in the recipes
+`rust` and `musl`, and on Arch in the packages `rust-musl` and `musl`. Copy it to `/usr/bin`, and
+`contrib/pacdog.toml` to `/etc`.
+
+On a system that has it already, pacdog is a package like any other, and upgrades itself. Its recipe
+builds the newest tag, so for a release: raise the version in `Cargo.toml`, tag that commit
+`vVERSION`, push both, and run `pacdog-bump pacdog` in the recipe repo.
 
 When it runs as root, builds run as the user `pacdog`, which has to exist.
 
@@ -65,14 +70,17 @@ a snapshot. `gpgv` is optional too: without it, sources are only checked against
 ## New upstream versions
 
 `pacdog-bump` finds new versions with nvchecker, downloads them, checks upstream's signature, and
-commits the new version and checksum to the recipe repo, one commit per package. It's meant for a
-normal machine, not for the LFS system. It never pushes.
+commits the new version and checksum to the recipe repo, one commit per package. It works on a clone
+of the recipes, not on the ones that `-Sy` fetches, and it never pushes.
 
     pacdog-bump --repo ../pacdog-recipes --print    what's outdated
     pacdog-bump --repo ../pacdog-recipes --build    update what still builds
     pacdog-bump --repo ../pacdog-recipes zlib=1.4   a version you pick
 
-It needs `nvchecker` and `gpgv`. `contrib/` has a systemd timer that runs it every week.
+It needs `nvchecker`, `git` and `gpgv`. To get a list every week in `/var/log/pacdog-updates.log`,
+without changing anything:
+
+    systemctl enable --now pacdog-updates.timer
 
 ## Code
 
