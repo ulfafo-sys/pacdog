@@ -73,9 +73,15 @@ a snapshot. `gpgv` is optional too: without it, sources are only checked against
 commits the new version and checksum to the recipe repo, one commit per package. It works on a clone
 of the recipes, not on the ones that `-Sy` fetches, and it never pushes.
 
-    pacdog-bump --repo ../pacdog-recipes --print    what's outdated
-    pacdog-bump --repo ../pacdog-recipes --build    update what still builds
+    pacdog-bump --repo ../pacdog-recipes --print    which installed packages are outdated
+    pacdog-bump --repo ../pacdog-recipes --build    update those that still build
+    pacdog-bump --repo ../pacdog-recipes zlib       one package, installed or not
     pacdog-bump --repo ../pacdog-recipes zlib=1.4   a version you pick
+    pacdog-bump --repo ../pacdog-recipes --all      every recipe
+
+Recipes of packages that aren't installed can therefore be old. `pacdog -S` looks for newer versions
+of what it's about to install, and tells you before it asks to go on. It installs the recipe's
+version either way.
 
 It needs `nvchecker`, `git` and `gpgv`. To get a list every week in `/var/log/pacdog-updates.log`,
 without changing anything:

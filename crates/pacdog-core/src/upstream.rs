@@ -2,17 +2,56 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
-use pacdog_core::recipe::{Recipe, Update, UpdateSource};
-use pacdog_core::types::{PkgName, Version};
 use toml::{Table, Value};
 
-/// Packages nvchecker couldn't find a version for are left out, with a warning.
-pub fn newest(recipes: &[&Recipe], keyfile: Option<&Path>) -> Result<BTreeMap<PkgName, Version>> {
-    let dir = tempfile::tempdir()?;
+use crate::error::{Error, IoContext, Result};
+use crate::recipe::{Recipe, Update, UpdateSource};
+use crate::types::{PkgName, Version};
+use crate::version::vercmp;
+
+/// How to run nvchecker.
+#[derive(Default)]
+pub struct Options<'a> {
+    /// API tokens, in nvchecker's format.
+    pub keyfile: Option<&'a Path>,
+    /// Run it as this user. It hands text from the recipes to a shell, so never run it as root.
+    pub user: Option<(u32, u32)>,
+    /// Give up after this long.
+    pub limit: Option<Duration>,
+    /// Hide what nvchecker itself has to say.
+    pub quiet: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Found {
+    /// The newest versions, also of packages whose recipe is up to date.
+    pub newest: BTreeMap<PkgName, Version>,
+    /// Packages nvchecker couldn't find a version for.
+    pub missing: Vec<PkgName>,
+    pub warnings: Vec<String>,
+}
+
+/// Whether upstream's version is newer than the recipe's.
+pub fn is_outdated(recipe: &Recipe, upstream: &Version) -> bool {
+    vercmp(upstream.as_str(), recipe.version.as_str()).is_gt()
+}
+
+/// Whether there is an nvchecker to ask.
+pub fn is_available() -> bool {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path).any(|dir| dir.join("nvchecker").is_file())
+}
+
+/// Recipes without an `[update]` section are skipped.
+pub fn newest(recipes: &[&Recipe], options: &Options) -> Result<Found> {
+    let dir = tempfile::tempdir().at("creating", std::env::temp_dir())?;
     let result = dir.path().join("newest.json");
     let mut config = Table::new();
     let mut general = Table::new();
@@ -20,8 +59,8 @@ pub fn newest(recipes: &[&Recipe], keyfile: Option<&Path>) -> Result<BTreeMap<Pk
     let old = dir.path().join("oldest.json");
     general.insert("oldver".into(), text(&old.to_string_lossy()));
     general.insert("newver".into(), text(&result.to_string_lossy()));
-    if let Some(keyfile) = keyfile {
-        let keyfile = std::path::absolute(keyfile)?;
+    if let Some(keyfile) = options.keyfile {
+        let keyfile = std::path::absolute(keyfile).at("opening", keyfile)?;
         general.insert("keyfile".into(), text(&keyfile.to_string_lossy()));
     }
     config.insert("__config__".into(), Value::Table(general));
@@ -31,38 +70,91 @@ pub fn newest(recipes: &[&Recipe], keyfile: Option<&Path>) -> Result<BTreeMap<Pk
         }
     }
     let path = dir.path().join("nvchecker.toml");
-    fs::write(&path, toml::to_string(&config)?)?;
+    let config = toml::to_string(&config).map_err(|e| Error::invalid(&path, e))?;
+    fs::write(&path, config).at("writing", &path)?;
 
-    let status = Command::new("nvchecker")
-        .args(["--logger", "pretty", "-l", "warning", "-c"])
-        .arg(&path)
-        // git would ask for a login if a repo is gone.
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .status()
-        .context("starting nvchecker (on Arch: pacman -S nvchecker)")?;
+    let status = run(dir.path(), &path, options)?;
     if !status.success() {
-        bail!("nvchecker failed ({status})");
+        return Err(Error::other(format!("nvchecker failed ({status})")));
     }
-    let found = parse(&fs::read_to_string(&result).context("reading nvchecker's results")?)?;
+    let json = fs::read_to_string(&result).at("reading", &result)?;
+    let json = parse(&json)
+        .ok_or_else(|| Error::other("nvchecker's results look different than expected"))?;
 
-    let mut newest = BTreeMap::new();
+    let mut found = Found::default();
     for recipe in recipes {
         let name = &recipe.name;
-        let Some(version) = found.get(name.as_str()) else {
-            eprintln!("warning: nvchecker found no version of {name}");
+        let Some(update) = &recipe.update else {
             continue;
         };
-        let ignore = recipe.update.iter().flat_map(|u| &u.ignore);
-        let mut ignore = ignore.map(|w| w.to_lowercase());
-        if ignore.any(|word| version.to_lowercase().contains(&word)) {
+        let Some(version) = json.get(name.as_str()) else {
+            found.missing.push(name.clone());
+            continue;
+        };
+        let lower = version.to_lowercase();
+        if update
+            .ignore
+            .iter()
+            .any(|w| lower.contains(&w.to_lowercase()))
+        {
             continue;
         }
         match version.parse() {
-            Ok(version) => _ = newest.insert(name.clone(), version),
-            Err(why) => eprintln!("warning: {name}: {why}"),
+            Ok(version) => _ = found.newest.insert(name.clone(), version),
+            Err(why) => found.warnings.push(format!("{name}: {why}")),
         }
     }
-    Ok(newest)
+    Ok(found)
+}
+
+/// Runs nvchecker with the config in `dir`, a directory of its own.
+fn run(dir: &Path, config: &Path, options: &Options) -> Result<ExitStatus> {
+    let mut command = Command::new("nvchecker");
+    command
+        .args(["--logger", "pretty", "-l", "warning", "-c"])
+        .arg(config)
+        // git would ask for a login if a repo is gone.
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null());
+    if options.quiet {
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    if let Some((uid, gid)) = options.user {
+        for path in [dir, config] {
+            std::os::unix::fs::chown(path, Some(uid), Some(gid)).at("giving away", path)?;
+        }
+        // Nothing of root's. git, for one, gives up if it can't read the settings in $HOME.
+        let keep = |name: &str| name == "PATH" || name.to_lowercase().ends_with("_proxy");
+        let vars = std::env::vars().filter(|(name, _)| keep(name));
+        command
+            .env_clear()
+            .envs(vars)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LANG", "C.UTF-8")
+            .env("HOME", dir)
+            .current_dir(dir)
+            .uid(uid)
+            .gid(gid);
+    }
+    let mut child = command.spawn().map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => Error::other("nvchecker isn't installed"),
+        _ => Error::other(format!("starting nvchecker: {e}")),
+    })?;
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().at("waiting for", "nvchecker")? {
+            return Ok(status);
+        }
+        if let Some(limit) = options.limit
+            && started.elapsed() > limit
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            let seconds = limit.as_secs();
+            return Err(Error::other(format!("no answer after {seconds} seconds")));
+        }
+        sleep(Duration::from_millis(50));
+    }
 }
 
 fn text(s: &str) -> Value {
@@ -155,21 +247,20 @@ fn escape(s: &str) -> String {
 }
 
 /// Reads nvchecker's results. Version 2 of the format has more detail per package than version 1.
-fn parse(json: &str) -> Result<BTreeMap<String, String>> {
-    let root: serde_json::Value = serde_json::from_str(json)?;
+fn parse(json: &str) -> Option<BTreeMap<String, String>> {
+    let root: serde_json::Value = serde_json::from_str(json).ok()?;
     let packages = match root.get("version") {
         Some(serde_json::Value::Number(_)) => root.get("data"),
         _ => Some(&root),
     };
-    let packages = packages.and_then(|p| p.as_object());
     let mut found = BTreeMap::new();
-    for (name, value) in packages.context("nvchecker's results look different than expected")? {
+    for (name, value) in packages?.as_object()? {
         let version = value.as_str().or_else(|| value.get("version")?.as_str());
         if let Some(version) = version {
             found.insert(name.clone(), version.to_owned());
         }
     }
-    Ok(found)
+    Some(found)
 }
 
 #[cfg(test)]
@@ -182,7 +273,7 @@ mod tests {
         let new = parse(r#"{"version": 2, "data": {"zlib": {"version": "1.3.2", "url": "x"}}}"#);
         assert_eq!(old, new.unwrap());
         assert_eq!(old["zlib"], "1.3.2");
-        assert!(parse("[]").is_err());
+        assert!(parse("[]").is_none());
     }
 
     #[test]

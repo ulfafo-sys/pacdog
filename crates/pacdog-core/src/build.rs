@@ -159,7 +159,7 @@ impl<'a> Builder<'a> {
     }
 
     /// The unprivileged user for builds, when running as root.
-    fn build_user(&self) -> Result<Option<User>> {
+    pub fn build_user(&self) -> Result<Option<User>> {
         if !rustix::process::geteuid().is_root() {
             return Ok(None);
         }

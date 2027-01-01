@@ -8,9 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 lexopt.workspace = true
 pacdog-core.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
-toml.workspace = true
 toml_edit.workspace = true
 
 [[test]]

@@ -28,6 +28,28 @@ repo   = "foo/foo"
 ignore = ["rc"]
 "#;
 
+/// An installed package, as in pacdog's own database.
+const META: &str = r#"reason = "explicit"
+installed = 2027-01-01T00:00:00Z
+name = "@name@"
+version = "1.0"
+release = 1
+epoch = 0
+summary = ""
+url = ""
+license = []
+size = 0
+built = 2027-01-01T00:00:00Z
+deps = []
+provides = []
+conflicts = []
+backup = []
+sonames_provided = []
+sonames_needed = []
+
+[options]
+"#;
+
 impl Setup {
     fn new(url: &str) -> Self {
         let s = Setup {
@@ -118,11 +140,11 @@ fn bumps_and_commits() {
     s.upstream(r#"{"version": 2, "data": {"foo": {"version": "1.1"}}}"#);
     let before = s.recipe();
 
-    let out = s.run(&["--print"]);
+    let out = s.run(&["--all", "--print"]);
     assert!(text(&out).contains("foo: 1.0 -> 1.1"), "{}", text(&out));
     assert_eq!(s.recipe(), before);
 
-    let out = s.run(&["--build"]);
+    let out = s.run(&["--all", "--build"]);
     assert!(out.status.success(), "{}", text(&out));
     fs::write(s.path("expected"), "new version\n").unwrap();
     // Only the values changed. Comments and layout are as they were.
@@ -139,7 +161,46 @@ fn bumps_and_commits() {
         "{config}"
     );
 
-    assert!(text(&s.run(&[])).contains("everything is up to date"));
+    assert!(text(&s.run(&["--all"])).contains("everything is up to date"));
+}
+
+#[test]
+fn looks_at_what_is_installed() {
+    let s = Setup::new("http://unused");
+    for name in ["bar", "local"] {
+        fs::create_dir(s.path(&format!("repo/{name}"))).unwrap();
+        fs::write(s.path(&format!("repo/{name}/build")), "").unwrap();
+    }
+    let bar = s.recipe().replace("foo", "bar");
+    fs::write(s.path("repo/bar/pkg.toml"), &bar).unwrap();
+    let local = "name = 'local'\nversion = '1'\nsummary = 'no [update] section'\n";
+    fs::write(s.path("repo/local/pkg.toml"), local).unwrap();
+    s.upstream(r#"{"foo": "1.1", "bar": "1.1"}"#);
+    let root = s.path("root");
+    fs::create_dir(&root).unwrap();
+    let run =
+        |args: &[&str]| s.run(&[&["--root", root.to_str().unwrap(), "--print"], args].concat());
+
+    let out = run(&[]);
+    assert!(!out.status.success());
+    assert!(text(&out).contains("use --all"), "{}", text(&out));
+
+    // The last one has no recipe any more.
+    for name in ["foo", "local", "gone"] {
+        let dir = root.join("var/lib/pacdog/local").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("meta.toml"), META.replace("@name@", name)).unwrap();
+    }
+    let out = run(&[]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(text(&out), "foo: 1.0 -> 1.1\n");
+    let asked = || fs::read_to_string(s.path("config-seen")).unwrap();
+    assert!(asked().contains("[foo]") && !asked().contains("[bar]"));
+
+    // By name it doesn't matter what's installed.
+    assert_eq!(text(&run(&["bar"])), "bar: 1.0 -> 1.1\n");
+    let all = text(&run(&["--all"]));
+    assert_eq!(all, "bar: 1.0 -> 1.1\nfoo: 1.0 -> 1.1\n");
 }
 
 #[test]
@@ -148,11 +209,11 @@ fn leaves_things_alone_when_it_should() {
     let s = Setup::new(&url);
     let before = s.recipe();
     s.upstream(r#"{"foo": "1.1rc1"}"#);
-    assert!(text(&s.run(&[])).contains("everything is up to date"));
+    assert!(text(&s.run(&["--all"])).contains("everything is up to date"));
     s.upstream(r#"{"foo": "0.9"}"#);
-    assert!(text(&s.run(&[])).contains("everything is up to date"));
+    assert!(text(&s.run(&["--all"])).contains("everything is up to date"));
     s.upstream("{}");
-    assert!(text(&s.run(&[])).contains("found no version of foo"));
+    assert!(text(&s.run(&["--all"])).contains("found no version of foo"));
 
     // A new version that doesn't build is reported, not committed.
     fs::write(s.path("repo/foo/build"), "echo broken upstream; false").unwrap();

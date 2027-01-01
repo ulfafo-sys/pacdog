@@ -36,6 +36,7 @@ pub mod state;
 pub mod sync;
 pub mod transaction;
 pub mod types;
+pub mod upstream;
 pub mod version;
 
 pub use error::{Error, Result};

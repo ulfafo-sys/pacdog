@@ -3,6 +3,7 @@
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use std::collections::BTreeSet;
 
@@ -22,6 +23,7 @@ use pacdog_core::state::State;
 use pacdog_core::sync;
 use pacdog_core::transaction::{self, Action, Transaction};
 use pacdog_core::types::Reason;
+use pacdog_core::upstream;
 
 use crate::Context;
 use crate::cli::{BuildOpts, InstallFilesOpts, MarkOpts, RemoveOpts, SyncOpts};
@@ -70,12 +72,61 @@ pub fn sync(ctx: &Context, opts: &SyncOpts) -> Result<ExitCode> {
     if opts.fetch_only {
         actions.retain(|a| matches!(a, Action::Fetch { .. }));
     }
+    if lock.is_some() {
+        look_upstream(&builder, &repo, &actions, opts);
+    }
     let transaction = Transaction {
         actions,
         overwrite: opts.overwrite.clone(),
         ..Default::default()
     };
     carry_out(ctx, &repo, &transaction, lock)
+}
+
+/// Tells which of the packages being installed have a newer version upstream. `pacdog-bump` only
+/// keeps an eye on what's installed already, so the recipes of other packages can be old. This is
+/// no reason to stop: without an answer, it's the recipe's version as always.
+fn look_upstream(builder: &Builder, repo: &Repo, actions: &[Action], opts: &SyncOpts) {
+    let recipes: Vec<&Recipe> = actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Install { name, from, .. } if from.is_none() || opts.targets.contains(name) => {
+                repo.get(name).ok().filter(|r| r.update.is_some())
+            }
+            _ => None,
+        })
+        .collect();
+    if recipes.is_empty() || !upstream::is_available() {
+        return;
+    }
+    heading("Looking for newer versions");
+    let found = builder.build_user().and_then(|user| {
+        let options = upstream::Options {
+            user,
+            limit: Some(Duration::from_secs(30)),
+            quiet: true,
+            ..Default::default()
+        };
+        upstream::newest(&recipes, &options)
+    });
+    let found = match found {
+        Ok(found) => found,
+        Err(e) => return ui::warn(format!("couldn't look for newer versions: {e}")),
+    };
+    for recipe in recipes {
+        if let Some(version) = found.newest.get(&recipe.name)
+            && upstream::is_outdated(recipe, version)
+        {
+            ui::warn(format!(
+                "{} {version} is out, but the recipe is for {}",
+                recipe.name, recipe.version
+            ));
+        }
+    }
+    if !found.missing.is_empty() {
+        let missing = list(found.missing);
+        ui::warn(format!("couldn't find the newest version of: {missing}"));
+    }
 }
 
 /// `-Sc`

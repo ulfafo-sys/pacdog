@@ -2,9 +2,7 @@
 //!
 //! It asks nvchecker what the newest versions are, downloads the new sources, checks their
 //! signatures where upstream signs, and writes the new version and checksums into `pkg.toml`. It
-//! runs on a normal machine or in CI, not on the LFS system. You review the commits.
-
-mod nvchecker;
+//! never pushes. You review the commits.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -15,6 +13,7 @@ use std::process::{Command, ExitCode};
 use anyhow::{Context, Result, anyhow, bail};
 use pacdog_core::build::Builder;
 use pacdog_core::config::Config;
+use pacdog_core::db::Db;
 use pacdog_core::event::Event;
 use pacdog_core::fetch::{cached_path, download, fetch};
 use pacdog_core::gomods;
@@ -22,7 +21,7 @@ use pacdog_core::recipe::{Origin, Recipe};
 use pacdog_core::repo::Repo;
 use pacdog_core::root::Root;
 use pacdog_core::types::{PkgName, Version};
-use pacdog_core::version::vercmp;
+use pacdog_core::upstream;
 use toml_edit::{DocumentMut, Item, Value};
 
 const HELP: &str = "\
@@ -30,12 +29,14 @@ usage: pacdog-bump [options] [NAME | NAME=VERSION]...
        pacdog-bump --go-modules GO.SUM > go.modules
 
 Updates recipes to the newest upstream versions, with one commit per package.
-Without names it looks at every recipe that has an [update] section.
+Without names it looks at the packages that are installed.
 NAME=VERSION sets a version yourself, without asking nvchecker.
 --go-modules makes the list of Go modules that a new recipe needs.
 
 options:
   --repo DIR       the recipe repo (default: the current directory)
+  --all            look at every recipe that has an [update] section
+  --root DIR       look at what is installed in DIR instead of /
   --print          only show what's outdated
   --build          build each new version first, and leave out those that fail
   --no-commit      change the files, but don't commit
@@ -47,6 +48,8 @@ options:
 #[derive(Default)]
 struct Options {
     repo: PathBuf,
+    root: PathBuf,
+    all: bool,
     print: bool,
     build: bool,
     commit: bool,
@@ -73,6 +76,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>> {
     use lexopt::prelude::*;
     let mut opts = Options {
         repo: ".".into(),
+        root: "/".into(),
         commit: true,
         ..Options::default()
     };
@@ -81,6 +85,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>> {
         match arg {
             Short('h') | Long("help") => return Ok(None),
             Long("repo") => opts.repo = p.value()?.into(),
+            Long("root") => opts.root = p.value()?.into(),
+            Long("all") => opts.all = true,
             Long("print") => opts.print = true,
             Long("build") => opts.build = true,
             Long("no-commit") => opts.commit = false,
@@ -130,15 +136,25 @@ fn run() -> Result<bool> {
 
     let mut newest = opts.versions.clone();
     if newest.is_empty() || !opts.names.is_empty() {
-        let recipes = select(&repo, &opts.names)?;
-        newest.extend(nvchecker::newest(&recipes, opts.keyfile.as_deref())?);
+        let recipes = select(&repo, &opts)?;
+        let options = upstream::Options {
+            keyfile: opts.keyfile.as_deref(),
+            ..Default::default()
+        };
+        let found = upstream::newest(&recipes, &options)?;
+        for name in found.missing {
+            eprintln!("warning: nvchecker found no version of {name}");
+        }
+        for warning in found.warnings {
+            eprintln!("warning: {warning}");
+        }
+        newest.extend(found.newest);
     }
 
     let mut outdated = Vec::new();
     for (name, version) in newest {
         let recipe = repo.get(&name)?;
-        let order = vercmp(version.as_str(), recipe.version.as_str());
-        if order.is_gt() {
+        if upstream::is_outdated(recipe, &version) {
             println!("{name}: {} -> {version}", recipe.version);
             outdated.push((recipe, version));
         } else if opts.versions.contains_key(&name) {
@@ -178,13 +194,18 @@ fn default_cache() -> Result<PathBuf> {
     Ok(cache.join("pacdog"))
 }
 
-fn select<'a>(repo: &'a Repo, names: &[PkgName]) -> Result<Vec<&'a Recipe>> {
-    if names.is_empty() {
+fn select<'a>(repo: &'a Repo, opts: &Options) -> Result<Vec<&'a Recipe>> {
+    if opts.names.is_empty() {
+        let installed = Db::new(&Root::new(&opts.root)?).installed()?;
+        if installed.is_empty() && !opts.all {
+            bail!("pacdog hasn't installed anything here; use --all to look at every recipe");
+        }
+        let wanted = |r: &&Recipe| opts.all || installed.contains_key(&r.name);
         let all = repo.recipes.values();
-        return Ok(all.filter(|r| r.update.is_some()).collect());
+        return Ok(all.filter(|r| r.update.is_some()).filter(wanted).collect());
     }
     let mut recipes = Vec::new();
-    for name in names {
+    for name in &opts.names {
         let recipe = repo.get(name)?;
         if recipe.update.is_none() {
             bail!("{name} has no [update] section; give the version yourself with {name}=VERSION");

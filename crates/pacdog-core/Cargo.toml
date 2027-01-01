@@ -12,8 +12,10 @@ jiff.workspace = true
 libc.workspace = true
 rustix.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 tar.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 ureq.workspace = true
@@ -21,4 +23,3 @@ zstd.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-tempfile.workspace = true

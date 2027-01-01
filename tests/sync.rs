@@ -1,6 +1,7 @@
 //! `-S`, `-Su`, `-Sy` and `-Sc`.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 use crate::common::{IGNORE_HOST, System, serve};
@@ -42,6 +43,64 @@ fn marking_decides_what_gets_removed() {
     assert_eq!(sys.ok(&["-Qi", "lib"]), info);
     sys.ok(&["-Rs", "app"]);
     assert_eq!(sys.ok(&["-Q"]), "");
+}
+
+#[test]
+fn installing_tells_about_newer_versions() {
+    let sys = System::new();
+    let bin = sys.tmp.path().join("bin");
+    let asked = sys.tmp.path().join("asked");
+    fs::create_dir(&bin).unwrap();
+    let nvchecker = |script: &str| {
+        let script = format!("#!/bin/sh\nfor last; do :; done\n{script}\n");
+        fs::write(bin.join("nvchecker"), script).unwrap();
+        let mode = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(bin.join("nvchecker"), mode).unwrap();
+    };
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let run = |args: &[&str]| {
+        let out = sys.command(args).env("PATH", &path).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{err}");
+        err
+    };
+    nvchecker(&format!(
+        "cp \"$last\" '{}'; out=$(sed -n 's/^newver = \"\\(.*\\)\"/\\1/p' \"$last\")\n\
+         echo '{{\"app\": \"2\", \"lib\": \"1\"}}' > \"$out\"",
+        asked.display()
+    ));
+    let update = "[update]\nsource = 'github'\nrepo = 'a/b'";
+    simple(&sys, "lib", "1", update);
+    simple(&sys, "quiet", "1", "");
+    simple(&sys, "lost", "1", update);
+    let app = format!("deps = ['lib', 'quiet', 'lost']\n{update}");
+    simple(&sys, "app", "1", &app);
+
+    // It's what the recipe says that gets installed.
+    let err = run(&["-S", "app"]);
+    assert!(
+        err.contains("app 2 is out, but the recipe is for 1"),
+        "{err}"
+    );
+    assert!(err.contains("newest version of: lost"), "{err}");
+    assert!(!err.contains("lib") && !err.contains("quiet"), "{err}");
+    assert!(sys.ok(&["-Q"]).contains("app 1-1\n"));
+
+    // Upgrades don't ask about everything again, and a preview doesn't ask at all.
+    fs::remove_file(&asked).unwrap();
+    simple(&sys, "lib", "2", update);
+    run(&["-Su"]);
+    run(&["-S", "--print", "app"]);
+    assert!(!asked.exists());
+    run(&["-S", "app"]);
+    let config = fs::read_to_string(&asked).unwrap();
+    assert!(config.contains("[app]") && !config.contains("[lib]"));
+
+    // No answer is no reason to stop.
+    nvchecker("echo noise >&2; exit 3");
+    let err = run(&["-S", "app"]);
+    assert!(err.contains("couldn't look for newer versions"), "{err}");
+    assert!(!err.contains("noise"), "{err}");
 }
 
 #[test]
