@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use anyhow::{Result, anyhow, bail};
-use pacdog_core::types::PkgName;
+use pacdog_core::types::{PkgName, Reason};
 
 pub const HELP: &str = "\
 usage: pacdog <operation> [options] [targets]
@@ -26,6 +26,9 @@ operations:
   -Q  query installed packages
         -i info   -l files   -o owner of a file   -k check files   -p read a package file
         -e explicitly installed   -d dependencies   -t not needed by anything   -m no recipe
+  -D  change why packages are installed, which decides what -Rs removes
+        --asexplicit keep it until it's removed by name
+        --asdeps     keep it for as long as something needs it
   -U  install package files    (--needed, --asdeps, --overwrite as for -S)
   -B  build a package without installing it
         -f build even if cached      -l only check the recipes for mistakes
@@ -66,6 +69,8 @@ pub enum Command {
     CleanCache,
     Remove(RemoveOpts),
     Query(QueryOpts),
+    /// `-D`
+    Mark(MarkOpts),
     /// `-U`
     InstallFiles(InstallFilesOpts),
     Build(BuildOpts),
@@ -116,6 +121,12 @@ pub enum QueryMode {
     Check,
 }
 
+#[derive(Debug, PartialEq)]
+pub struct MarkOpts {
+    pub reason: Reason,
+    pub targets: Vec<PkgName>,
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct InstallFilesOpts {
     pub needed: bool,
@@ -152,7 +163,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<(Globals, Comma
         match arg {
             Short('h') | Long("help") => return Ok((globals, Command::Help)),
             Short('V') | Long("version") => return Ok((globals, Command::Version)),
-            Short(c @ ('S' | 'R' | 'Q' | 'U' | 'B')) => match raw.op.replace(c) {
+            Short(c @ ('S' | 'R' | 'Q' | 'D' | 'U' | 'B')) => match raw.op.replace(c) {
                 Some(old) if old != c => bail!("-{old} and -{c} can't be used together"),
                 _ => {}
             },
@@ -167,6 +178,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<(Globals, Comma
             Long("print") => globals.print = true,
             Long("needed") => _ = raw.long.insert("needed"),
             Long("asdeps") => _ = raw.long.insert("asdeps"),
+            Long("asexplicit") => _ = raw.long.insert("asexplicit"),
             Long("overwrite") => raw.overwrite.push(p.value()?.string()?),
             Value(v) => raw.targets.push(v),
             _ => return Err(arg.unexpected().into()),
@@ -203,6 +215,15 @@ impl Raw {
                 targets: self.some_names()?,
             }),
             'Q' => self.query()?,
+            'D' => Command::Mark(MarkOpts {
+                reason: match (self.long("asexplicit"), self.long("asdeps")) {
+                    (true, false) => Reason::Explicit,
+                    (false, true) => Reason::Dependency,
+                    (true, true) => bail!("--asexplicit and --asdeps can't be used together"),
+                    (false, false) => bail!("-D needs --asexplicit or --asdeps"),
+                },
+                targets: self.some_names()?,
+            }),
             'U' => Command::InstallFiles(InstallFilesOpts {
                 needed: self.long("needed"),
                 asdeps: self.long("asdeps"),
@@ -370,6 +391,24 @@ mod tests {
             panic!()
         };
         assert!(q.deps && q.unrequired);
+    }
+
+    #[test]
+    fn mark() {
+        for (args, reason) in [
+            ("-D --asexplicit zlib", Reason::Explicit),
+            ("-D zlib --asdeps", Reason::Dependency),
+        ] {
+            let targets = vec!["zlib".parse().unwrap()];
+            assert_eq!(
+                cmd(args).unwrap(),
+                Command::Mark(MarkOpts { reason, targets })
+            );
+        }
+        assert!(err("-D zlib").contains("needs --asexplicit or --asdeps"));
+        assert!(err("-D --asdeps --asexplicit zlib").contains("together"));
+        assert!(err("-D --asdeps").contains("no targets"));
+        assert!(err("-S --asexplicit zlib").contains("--asexplicit doesn't apply"));
     }
 
     #[test]

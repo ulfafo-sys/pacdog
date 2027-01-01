@@ -6,6 +6,7 @@ Gentoo, and it's operated like pacman. Named for Daim, who is a very good dog.
     pacdog -S grep          build and install grep and everything it needs
     pacdog -Syu             update the recipes, then upgrade everything
     pacdog -Rs grep         remove it again, with the dependencies nothing else needs
+    pacdog -D --asdeps xz   mark it as a dependency, or with --asexplicit as wanted for itself
     pacdog -Qo /usr/bin/xz  which package a file belongs to
     pacdog -h               the rest
 

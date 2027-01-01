@@ -96,6 +96,7 @@ fn run() -> Result<ExitCode> {
         Command::Search(words) => query::search(&ctx, &words),
         Command::Build(opts) => ops::build(&ctx, &opts),
         Command::Remove(opts) => ops::remove(&ctx, &opts),
+        Command::Mark(opts) => ops::mark(&ctx, &opts),
         Command::InstallFiles(opts) => ops::install_files(&ctx, &opts),
         Command::Sync(opts) => ops::sync(&ctx, &opts),
         Command::CleanCache => ops::clean_cache(&ctx),

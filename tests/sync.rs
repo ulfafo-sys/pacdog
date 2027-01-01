@@ -14,6 +14,37 @@ fn simple(sys: &System, name: &str, version: &str, toml: &str) {
 }
 
 #[test]
+fn marking_decides_what_gets_removed() {
+    let sys = System::new();
+    simple(&sys, "lib", "1", "");
+    simple(&sys, "app", "1", "deps = ['lib']");
+    sys.ok(&["-S", "app"]);
+    let info = sys.ok(&["-Qi", "lib"]);
+    assert_eq!(sys.ok(&["-Qeq"]), "app\n");
+
+    // Neither of these changes anything.
+    let err = sys.fails(&["-D", "--asexplicit", "lib", "nope"]);
+    assert!(err.contains("nope"), "{err}");
+    let plan = sys.ok(&["-D", "--asexplicit", "--print", "lib"]);
+    assert_eq!(plan, "lib: dependency -> explicit\n");
+    assert_eq!(sys.ok(&["-Qi", "lib"]), info);
+
+    assert_eq!(sys.ok(&["-D", "--asexplicit", "lib"]), plan);
+    assert!(sys.ok(&["-D", "--asexplicit", "lib"]).contains("already"));
+    assert_eq!(sys.ok(&["-Qeq"]), "app\nlib\n");
+    assert!(sys.ok(&["-Qk", "lib"]).contains("0 problems"));
+    sys.ok(&["-Rs", "app"]);
+    assert_eq!(sys.ok(&["-Qq"]), "lib\n");
+
+    // And back, with everything else about the package as it was.
+    sys.ok(&["-S", "app"]);
+    sys.ok(&["-D", "--asdeps", "lib"]);
+    assert_eq!(sys.ok(&["-Qi", "lib"]), info);
+    sys.ok(&["-Rs", "app"]);
+    assert_eq!(sys.ok(&["-Q"]), "");
+}
+
+#[test]
 fn deep_chain_from_an_empty_root() {
     let sys = System::new();
     simple(&sys, "e", "1", "");

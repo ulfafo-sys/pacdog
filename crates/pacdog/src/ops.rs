@@ -1,4 +1,4 @@
-//! Commands that do something: `-S`, `-R`, `-U` and `-B`.
+//! Commands that do something: `-S`, `-R`, `-D`, `-U` and `-B`.
 
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -24,7 +24,7 @@ use pacdog_core::transaction::{self, Action, Transaction};
 use pacdog_core::types::Reason;
 
 use crate::Context;
-use crate::cli::{BuildOpts, InstallFilesOpts, RemoveOpts, SyncOpts};
+use crate::cli::{BuildOpts, InstallFilesOpts, MarkOpts, RemoveOpts, SyncOpts};
 use crate::progress::{Progress, heading};
 use crate::ui::{self, list, say};
 
@@ -114,6 +114,29 @@ pub fn remove(ctx: &Context, opts: &RemoveOpts) -> Result<ExitCode> {
         ..Default::default()
     };
     carry_out(ctx, &Repo::default(), &transaction, lock)
+}
+
+/// `-D`
+pub fn mark(ctx: &Context, opts: &MarkOpts) -> Result<ExitCode> {
+    let _lock = begin(ctx)?;
+    let db = Db::new(&ctx.root);
+    // All of them first, so a typo doesn't leave the job half done.
+    for name in &opts.targets {
+        db.require(name)?;
+    }
+    for name in &opts.targets {
+        let old = db.require(name)?.reason;
+        let new = opts.reason;
+        if old == new {
+            say!("{name} is already marked as {new}");
+            continue;
+        }
+        if !ctx.globals.print {
+            db.set_reason(name, new)?;
+        }
+        say!("{name}: {old} -> {new}");
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// `-U`
