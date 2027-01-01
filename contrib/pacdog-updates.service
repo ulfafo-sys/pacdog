@@ -6,6 +6,8 @@ After=network-online.target
 [Service]
 Type=oneshot
 User=pacdog
+# That user has no home directory, and nvchecker looks for a file there.
+Environment=HOME=/tmp
 ExecStart=/usr/bin/pacdog-bump --repo /var/lib/pacdog/repos/main --print
 # The list ends up here. Problems go to the journal.
 StandardOutput=truncate:/var/log/pacdog-updates.log
