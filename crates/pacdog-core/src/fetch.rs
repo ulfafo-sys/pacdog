@@ -26,6 +26,9 @@ static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
     ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
+        // Without this, some servers compress what they send, and checksums and signatures don't
+        // match. download.samba.org does that.
+        .accept_encoding("identity")
         .user_agent(concat!("pacdog/", env!("CARGO_PKG_VERSION")))
         .build()
         .into()
