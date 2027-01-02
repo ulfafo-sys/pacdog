@@ -1,7 +1,7 @@
 # pacdog
 
 A package manager for a self-built Linux system. It builds everything from source in a sandbox, like
-Gentoo, and it's operated like pacman. Named for Daim, who is a very good dog.
+Gentoo, and it's operated like pacman. Named for Daim, who is a very good dog. Den beste og lengste.
 
     pacdog -S grep          build and install grep and everything it needs
     pacdog -Syu             update the recipes, then upgrade everything
